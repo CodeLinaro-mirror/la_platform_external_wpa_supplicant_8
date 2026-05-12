@@ -2222,8 +2222,21 @@ ndk::ScopedAStatus StaNetwork::setKeyMgmtInternal(
 	if ((res == 0) && (key_mgmt_mask & WPA_KEY_MGMT_SAE) &&
 		(capa.key_mgmt_iftype[WPA_IF_STATION] & WPA_DRIVER_CAPA_KEY_MGMT_SAE_EXT_KEY)) {
 		key_mgmt_mask |= WPA_KEY_MGMT_SAE_EXT_KEY;
+#ifdef CONFIG_ENC_ASSOC
+		if ((wpa_s->drv_flags2 &
+		     WPA_DRIVER_FLAGS2_ASSOCIATION_FRAME_ENCRYPTION) &&
+		    (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_EPPKE))
+			key_mgmt_mask |= WPA_KEY_MGMT_EPPKE;
+#endif /* CONFIG_ENC_ASSOC */
 	}
 #endif
+#ifdef CONFIG_IEEE8021X_AUTH
+	if (wpa_key_mgmt_wpa_ieee8021x(key_mgmt_mask) &&
+	    (wpa_s->drv_flags2 &
+	     WPA_DRIVER_FLAGS2_ASSOCIATION_FRAME_ENCRYPTION) &&
+	    (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_802_1X_AUTH))
+		wpa_ssid->eap_over_auth_frame = 1;
+#endif /* CONFIG_IEEE8021X_AUTH */
 	setFastTransitionKeyMgmt(key_mgmt_mask);
 #ifdef CONFIG_OCV
 	if (!(key_mgmt_mask & WPA_KEY_MGMT_NONE))
@@ -2235,7 +2248,23 @@ ndk::ScopedAStatus StaNetwork::setKeyMgmtInternal(
 		// Do not allow to connect to Open network when OWE is selected
 		wpa_ssid->owe_only = 1;
 		wpa_ssid->owe_ptk_workaround = 1;
+#ifdef CONFIG_ENC_ASSOC
+		if ((wpa_s->drv_flags2 &
+		     WPA_DRIVER_FLAGS2_ASSOCIATION_FRAME_ENCRYPTION) &&
+		    (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_EPPKE))
+			key_mgmt_mask |= WPA_KEY_MGMT_EPPKE;
+#endif /* CONFIG_ENC_ASSOC */
 	}
+#ifdef CONFIG_PMKSA_PRIVACY
+	if ((key_mgmt_mask & WPA_KEY_MGMT_EPPKE) &&
+	    (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_PMKSA_PRIVACY))
+		wpa_ssid->pmksa_privacy = 1;
+#ifdef CONFIG_IEEE8021X_AUTH
+	if (wpa_ssid->eap_over_auth_frame == 1 &&
+	    (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_PMKSA_PRIVACY))
+		wpa_ssid->pmksa_privacy = 1;
+#endif /* CONFIG_IEEE8021X_AUTH */
+#endif /* CONFIG_PMKSA_PRIVACY */
 	wpa_ssid->key_mgmt = key_mgmt_mask;
 	wpa_printf(MSG_MSGDUMP, "key_mgmt: 0x%x", wpa_ssid->key_mgmt);
 	resetInternalStateAfterParamsUpdate();
