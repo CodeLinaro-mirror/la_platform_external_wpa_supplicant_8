@@ -511,6 +511,7 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
 					     &sta->mld_info);
 		}
 #endif /* CONFIG_IEEE80211BE */
+		wpa_auth_set_auth_alg(sta->wpa_sm, sta->auth_alg);
 		res = wpa_validate_wpa_ie(hapd->wpa_auth, sta->wpa_sm,
 					  hapd->iface->freq,
 					  ie, ielen,
