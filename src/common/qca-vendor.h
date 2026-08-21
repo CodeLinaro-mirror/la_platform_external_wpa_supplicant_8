@@ -2182,14 +2182,23 @@ enum qca_roam_reason {
 enum qca_wlan_vendor_attr_roam_auth {
 	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_INVALID = 0,
 	/* Indicates BSSID of the roamed AP for non-MLO roaming and MLD address
-	 * of the roamed AP for MLO roaming.
+	 * of the roamed AP for MLO roaming. For SMD BSS transition, this
+	 * carries the Target AP MLD address.
 	 */
 	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_BSSID,
 	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_REQ_IE,
 	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_RESP_IE,
 	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_AUTHORIZED,
 	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_KEY_REPLAY_CTR,
+	/* KCK of the PTK. For SMD Transition - Per-AP MLD PTK (PTK mode = 1),
+	 * this carries the KCK derived for the target AP MLD.
+	 * Not used for SMD Transition - Per-SMD PTK (PTK mode = 0).
+	 */
 	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_PTK_KCK,
+	/* KEK of the PTK. For SMD Transition - Per-AP MLD PTK (PTK mode = 1),
+	 * this carries the KEK derived for the target AP MLD.
+	 * Not used for SMD Transition - Per-SMD PTK (PTK mode = 0).
+	 */
 	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_PTK_KEK,
 	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SUBNET_STATUS,
 	/* Indicates the status of re-association requested by user space for
@@ -2231,6 +2240,8 @@ enum qca_wlan_vendor_attr_roam_auth {
 	/* A nested attribute containing per-link information of all the links
 	 * of MLO connection done while roaming. The attributes used inside this
 	 * nested attribute are defined in enum qca_wlan_vendor_attr_mlo_links.
+	 * For SMD BSS transition, this attribute carries the new setup links
+	 * at the target AP MLD.
 	 */
 	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_MLO_LINKS = 15,
 	/* Flag attribute, The driver sets this flag to indicate that both the
@@ -2238,6 +2249,55 @@ enum qca_wlan_vendor_attr_roam_auth {
 	 * Response frame were transmitted encrypted over the air.
 	 */
 	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_ASSOC_ENCRYPTED = 16,
+
+	/* Flag attribute (NLA_FLAG) indicating this roam event is an SMD
+	 * (Seamless Mobility Domain) BSS transition (IEEE 802.11bi).
+	 * When present, the SMD-specific attributes below are valid.
+	 * See the enum documentation above for per-roam-type attribute usage.
+	 */
+	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_TRANSITION = 18,
+
+	/* u8 attribute: PTK mode for SMD BSS transition.
+	 * 0 = Per-SMD PTK mode - a single PTK is shared across all AP MLDs
+	 *     within the SMD; no new PTK derivation occurs on transition.
+	 * 1 = Per-AP MLD PTK mode - a new PTK is derived for the target AP
+	 *     MLD; KCK and KEK are provided via PTK_KCK and PTK_KEK.
+	 * Valid only when QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_TRANSITION is set.
+	 */
+	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_PTK_MODE = 19,
+
+	/* 6-byte attribute: link-level BSSID of the target AP.
+	 * For SMD BSS transition, this is the BSSID of the specific AP link
+	 * affiliated with the target AP MLD. The MLD MAC address of the target
+	 * AP MLD is carried in QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_BSSID.
+	 * Valid only when QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_TRANSITION is set.
+	 */
+	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_TARGET_AP_BSSID = 20,
+
+	/* Binary attribute: complete ST Preparation Request frame (Action frame
+	 * body) exchanged during the SMD BSS transition preparation phase.
+	 * Used by the supplicant to update MSCS/SCS descriptor elements.
+	 * Valid only when QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_TRANSITION is set.
+	 */
+	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_ST_PREP_REQ = 21,
+
+	/* Binary attribute: complete ST Preparation Response frame (Action
+	 * frame body).
+	 * Valid only when QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_TRANSITION is set.
+	 */
+	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_ST_PREP_RESP = 22,
+
+	/* Binary attribute: complete ST Execution Request frame (Action frame
+	 * body) exchanged during the SMD BSS transition execution phase.
+	 * Valid only when QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_TRANSITION is set.
+	 */
+	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_ST_EXEC_REQ = 23,
+
+	/* Binary attribute: complete ST Execution Response frame (Action frame
+	 * body).
+	 * Valid only when QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_TRANSITION is set.
+	 */
+	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_ST_EXEC_RESP = 24,
 
 	/* keep last */
 	QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_AFTER_LAST,

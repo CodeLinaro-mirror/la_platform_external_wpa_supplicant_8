@@ -766,17 +766,81 @@ static int nl80211_get_assoc_link_id(const u8 *data, u8 len)
 
 
 static void nl80211_parse_mlo_info(struct wpa_driver_nl80211_data *drv,
-				   bool qca_roam_auth,
+				   bool qca_roam_auth, bool smd_transition,
 				   struct nlattr *addr,
 				   struct nlattr *mlo_links,
 				   struct nlattr *req_ie,
-				   struct nlattr *resp_ie)
+				   struct nlattr *resp_ie,
+				   struct nlattr *target_ap_bssid)
 {
 	const u8 *ml_ie;
 	struct driver_sta_mlo_info *mlo = &drv->sta_mlo_info;
 	int res;
 
-	if (!addr || !mlo_links || !resp_ie)
+	if (!addr || !mlo_links)
+		return;
+
+	if (smd_transition) {
+		/*
+		 * For an SMD BSS transition there are no (Re)Association
+		 * Request/Response frames, so the assoc Link ID cannot be
+		 * derived from a Basic Multi-Link element in resp_ie.
+		 * QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_BSSID carries the target AP
+		 * MLD address and QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_MLO_LINKS
+		 * carries the newly setup links at the target AP MLD.
+		 * QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_TARGET_AP_BSSID indicates the
+		 * primary active link's BSSID after the transition and is
+		 * used to determine the assoc Link ID and is copied directly
+		 * to drv->bssid.
+		 */
+		if (!target_ap_bssid ||
+		    nla_len(target_ap_bssid) != ETH_ALEN)
+			return;
+
+		os_memcpy(mlo->ap_mld_addr, nla_data(addr), ETH_ALEN);
+		wpa_printf(MSG_DEBUG,
+			   "nl80211: SMD transition target AP MLD MAC Address "
+			   MACSTR, MAC2STR(mlo->ap_mld_addr));
+
+#ifdef CONFIG_DRIVER_NL80211_QCA
+		nl80211_parse_qca_vendor_mlo_link_info(mlo, mlo_links);
+#endif /* CONFIG_DRIVER_NL80211_QCA */
+		mlo->req_links = mlo->valid_links;
+
+		/*
+		 * QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_TARGET_AP_BSSID represents
+		 * the primary active link after roaming to the target AP MLD
+		 * and is copied directly to drv->bssid regardless of whether
+		 * a matching link entry is found in the MLO links attribute.
+		 */
+		os_memcpy(drv->bssid, nla_data(target_ap_bssid), ETH_ALEN);
+		os_memcpy(drv->prev_bssid, drv->bssid, ETH_ALEN);
+
+		res = -1;
+		for_each_link(mlo->valid_links, res) {
+			if (ether_addr_equal(mlo->links[res].bssid,
+					     nla_data(target_ap_bssid)))
+				break;
+		}
+		if (res < 0 || res >= MAX_NUM_MLD_LINKS ||
+		    !(mlo->valid_links & BIT(res))) {
+			wpa_printf(MSG_INFO,
+				   "nl80211: SMD BSS transition: Target AP BSSID not found in MLO links");
+			/*
+			 * Fall back to the lowest valid link ID for MLO
+			 * bookkeeping purposes; drv->bssid has already been
+			 * set to the target AP BSSID above regardless.
+			 */
+			for_each_link(mlo->valid_links, res)
+				break;
+			if (res < 0 || res >= MAX_NUM_MLD_LINKS)
+				res = 0;
+		}
+		mlo->assoc_link_id = res;
+		return;
+	}
+
+	if (!resp_ie)
 		return;
 
 	ml_ie = get_ml_ie(nla_data(resp_ie), nla_len(resp_ie),
@@ -993,12 +1057,20 @@ static void mlme_event_connect(struct wpa_driver_nl80211_data *drv,
 			       struct nlattr *fils_pmk,
 			       struct nlattr *fils_pmkid,
 			       struct nlattr *mlo_links,
-			       struct nlattr *assoc_encrypted)
+			       struct nlattr *assoc_encrypted,
+			       struct nlattr *smd_transition,
+			       struct nlattr *smd_ptk_mode,
+			       struct nlattr *target_ap_bssid,
+			       struct nlattr *st_prep_req,
+			       struct nlattr *st_prep_resp,
+			       struct nlattr *st_exec_req,
+			       struct nlattr *st_exec_resp)
 {
 	union wpa_event_data event;
 	const u8 *ssid = NULL;
 	u16 status_code;
 	int ssid_len;
+	bool smd_bss_transition = smd_transition != NULL;
 
 	if (drv->capa.flags & WPA_DRIVER_FLAGS_SME) {
 		/*
@@ -1085,9 +1157,9 @@ static void mlme_event_connect(struct wpa_driver_nl80211_data *drv,
 
 	drv->associated = 1;
 	os_memset(&drv->sta_mlo_info, 0, sizeof(drv->sta_mlo_info));
-	nl80211_parse_mlo_info(drv, qca_roam_auth, addr, mlo_links, req_ie,
-			       resp_ie);
-	if (!drv->sta_mlo_info.valid_links && addr) {
+	nl80211_parse_mlo_info(drv, qca_roam_auth, smd_bss_transition, addr,
+			       mlo_links, req_ie, resp_ie, target_ap_bssid);
+	if (!drv->sta_mlo_info.valid_links && addr && !smd_bss_transition) {
 		os_memcpy(drv->bssid, nla_data(addr), ETH_ALEN);
 		os_memcpy(drv->prev_bssid, drv->bssid, ETH_ALEN);
 	}
@@ -1170,6 +1242,59 @@ static void mlme_event_connect(struct wpa_driver_nl80211_data *drv,
 
 	if (assoc_encrypted)
 		event.assoc_info.assoc_encrypted = true;
+
+	if (smd_bss_transition) {
+		bool per_ap_mld_ptk = smd_ptk_mode &&
+			nla_get_u8(smd_ptk_mode) == 1;
+
+		event.assoc_info.smd.transition = true;
+		event.assoc_info.smd.per_ap_mld_ptk = per_ap_mld_ptk;
+
+		/*
+		 * With an SMD BSS transition, the driver shall always set
+		 * QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_AUTHORIZED, but set it here
+		 * unconditionally as well to be robust against drivers that
+		 * do not set it.
+		 */
+		event.assoc_info.authorized = 1;
+
+		/*
+		 * Per-SMD PTK mode (PTK mode = 0) reuses the existing PTK, so
+		 * KCK/KEK are not provided/used for this transition. Clear
+		 * any KCK/KEK that might have been parsed above so that the
+		 * core supplicant does not update the PTK KCK/KEK in this
+		 * case.
+		 */
+		if (!per_ap_mld_ptk) {
+			event.assoc_info.ptk_kck = NULL;
+			event.assoc_info.ptk_kck_len = 0;
+			event.assoc_info.ptk_kek = NULL;
+			event.assoc_info.ptk_kek_len = 0;
+		}
+
+		if (st_prep_req) {
+			event.assoc_info.smd.st_prep_req = nla_data(st_prep_req);
+			event.assoc_info.smd.st_prep_req_len =
+				nla_len(st_prep_req);
+		}
+		if (st_prep_resp) {
+			event.assoc_info.smd.st_prep_resp =
+				nla_data(st_prep_resp);
+			event.assoc_info.smd.st_prep_resp_len =
+				nla_len(st_prep_resp);
+		}
+		if (st_exec_req) {
+			event.assoc_info.smd.st_exec_req = nla_data(st_exec_req);
+			event.assoc_info.smd.st_exec_req_len =
+				nla_len(st_exec_req);
+		}
+		if (st_exec_resp) {
+			event.assoc_info.smd.st_exec_resp =
+				nla_data(st_exec_resp);
+			event.assoc_info.smd.st_exec_resp_len =
+				nla_len(st_exec_resp);
+		}
+	}
 
 	wpa_supplicant_event(drv->ctx, EVENT_ASSOC, &event);
 
@@ -3095,6 +3220,7 @@ static void qca_nl80211_key_mgmt_auth(struct wpa_driver_nl80211_data *drv,
 {
 	struct nlattr *tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_MAX + 1];
 	u8 *bssid;
+	bool smd_transition;
 
 	wpa_printf(MSG_DEBUG,
 		   "nl80211: Key management roam+auth vendor event received");
@@ -3103,13 +3229,39 @@ static void qca_nl80211_key_mgmt_auth(struct wpa_driver_nl80211_data *drv,
 		      (struct nlattr *) data, len, NULL) ||
 	    !tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_BSSID] ||
 	    nla_len(tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_BSSID]) != ETH_ALEN ||
-	    !tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_REQ_IE] ||
-	    !tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_RESP_IE] ||
 	    !tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_AUTHORIZED])
 		return;
 
+	/*
+	 * QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_TRANSITION indicates an SMD
+	 * (Seamless Mobility Domain) BSS transition to a new AP MLD within
+	 * the same SMD (IEEE P802.11bn). In that case, there are no
+	 * (Re)Association Request/Response frames; ST preparation/execution
+	 * request/response frames are used instead and
+	 * QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_REQ_IE/RESP_IE are not provided.
+	 */
+	smd_transition =
+		!!tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_TRANSITION];
+
+	if (!smd_transition &&
+	    (!tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_REQ_IE] ||
+	     !tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_RESP_IE]))
+		return;
+
+	if (smd_transition &&
+	    (!tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_TARGET_AP_BSSID] ||
+	     nla_len(tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_TARGET_AP_BSSID]) !=
+	     ETH_ALEN ||
+	     !tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_MLO_LINKS])) {
+		wpa_printf(MSG_DEBUG,
+			   "nl80211: SMD BSS transition event is missing mandatory attribute(s)");
+		return;
+	}
+
 	bssid = nla_data(tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_BSSID]);
 	wpa_printf(MSG_DEBUG, "  * roam BSSID " MACSTR, MAC2STR(bssid));
+	if (smd_transition)
+		wpa_printf(MSG_DEBUG, "  * SMD BSS transition roam event");
 
 	mlme_event_connect(drv, NL80211_CMD_ROAM, true, NULL,
 			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_BSSID],
@@ -3125,7 +3277,14 @@ static void qca_nl80211_key_mgmt_auth(struct wpa_driver_nl80211_data *drv,
 			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_PMK],
 			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_PMKID],
 			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_MLO_LINKS],
-			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_ASSOC_ENCRYPTED]);
+			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_ASSOC_ENCRYPTED],
+			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_TRANSITION],
+			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_PTK_MODE],
+			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_TARGET_AP_BSSID],
+			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_ST_PREP_REQ],
+			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_ST_PREP_RESP],
+			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_ST_EXEC_REQ],
+			   tb[QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_ST_EXEC_RESP]);
 
 #ifdef ANDROID
 #ifdef ANDROID_LIB_EVENT
@@ -5146,7 +5305,8 @@ static void do_process_drv_event(struct i802_bss *bss, int cmd,
 				   tb[NL80211_ATTR_PMK],
 				   tb[NL80211_ATTR_PMKID],
 				   tb[NL80211_ATTR_MLO_LINKS],
-				   tb[NL80211_ATTR_ASSOC_ENCRYPTED]);
+				   tb[NL80211_ATTR_ASSOC_ENCRYPTED],
+				   NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 		break;
 	case NL80211_CMD_CH_SWITCH_STARTED_NOTIFY:
 		mlme_event_ch_switch(drv,

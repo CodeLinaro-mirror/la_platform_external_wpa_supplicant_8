@@ -1268,6 +1268,146 @@ ParseRes ieee802_11_parse_link_assoc_resp(struct ieee802_11_elems *elems,
 }
 
 
+/*
+ * ieee802_11_parse_reconf_add_link - Parse STA Profile of an Add Link
+ * Per-STA Profile subelement for a given link from a Reconfiguration
+ * Multi-Link element (e.g., as carried in an SMD BSS transition ST
+ * preparation request; see IEEE P802.11bn, 37.16.6.2 (ST preparation
+ * request transmission)).
+ *
+ * Unlike the Basic Multi-Link element handled by
+ * ieee802_11_parse_link_profile(), the Reconfiguration Multi-Link element
+ * uses a different STA Control field layout (see Figure 9-1183, STA Control
+ * field format for the Reconfiguration Multi-Link element) and its STA
+ * Profile field for an Add Link operation carries the complete profile
+ * (capabilities elements) for the corresponding link, without a leading
+ * Capability Information/Status Code pair.
+ */
+ParseRes ieee802_11_parse_reconf_add_link(struct ieee802_11_elems *elems,
+					  struct wpabuf *mlbuf,
+					  u8 link_id, bool show_errors)
+{
+	const struct ieee80211_eht_ml *ml;
+	const u8 *pos;
+	ParseRes res = ParseFailed;
+	size_t len;
+	u8 common_info_len;
+
+	pos = wpabuf_head(mlbuf);
+	len = wpabuf_len(mlbuf);
+
+	/* Must have control and common info length */
+	if (len < sizeof(*ml) + 1 || len < sizeof(*ml) + pos[sizeof(*ml)])
+		goto out;
+
+	ml = (const struct ieee80211_eht_ml *) pos;
+
+	/* Only interested in the Reconfiguration Multi-Link element type */
+	if ((le_to_host16(ml->ml_control) & MULTI_LINK_CONTROL_TYPE_MASK) !=
+	     MULTI_LINK_CONTROL_TYPE_RECONF)
+		goto out;
+
+	/* Skip the common info */
+	common_info_len = pos[sizeof(*ml)];
+	len -= sizeof(*ml) + common_info_len;
+	pos += sizeof(*ml) + common_info_len;
+
+	while (len > 2) {
+		size_t sub_elem_len, sta_info_len;
+		u16 sta_control;
+		u8 sub_link_id, reconf_type;
+		int num_frag_subelems;
+
+		num_frag_subelems =
+			ieee802_11_defrag_mle_subelem(mlbuf, pos,
+						      &sub_elem_len);
+		if (num_frag_subelems < 0) {
+			wpa_printf(MSG_DEBUG,
+				   "MLD: Failed to parse Reconfiguration MLE subelem");
+			goto out;
+		}
+		if ((size_t) num_frag_subelems * 2 > len)
+			goto out;
+		len -= num_frag_subelems * 2;
+
+		if (2 + sub_elem_len > len) {
+			if (show_errors)
+				wpa_printf(MSG_DEBUG,
+					   "MLD: error: len=%zu, sub_elem_len=%zu",
+					   len, sub_elem_len);
+			goto out;
+		}
+
+		if (*pos != MULTI_LINK_SUB_ELEM_ID_PER_STA_PROFILE ||
+		    sub_elem_len < 2) {
+			pos += 2 + sub_elem_len;
+			len -= 2 + sub_elem_len;
+			continue;
+		}
+
+		sta_control = WPA_GET_LE16(pos + 2);
+		sub_link_id = sta_control & EHT_PER_STA_RECONF_CTRL_LINK_ID_MSK;
+		reconf_type = EHT_PER_STA_RECONF_CTRL_OP_UPDATE_TYPE_VAL(
+			sta_control & EHT_PER_STA_RECONF_CTRL_OP_UPDATE_TYPE_MSK);
+
+		if (sub_link_id != link_id ||
+		    reconf_type != EHT_RECONF_TYPE_ADD_LINK) {
+			pos += 2 + sub_elem_len;
+			len -= 2 + sub_elem_len;
+			continue;
+		}
+
+		if (sub_elem_len < 3) {
+			if (show_errors)
+				wpa_printf(MSG_DEBUG,
+					   "MLD: error: sub_elem_len=%zu < 3",
+					   sub_elem_len);
+			goto out;
+		}
+
+		sta_info_len = *(pos + 4);
+		if (sub_elem_len < sta_info_len + 3 || sta_info_len < 1) {
+			if (show_errors)
+				wpa_printf(MSG_DEBUG,
+					   "MLD: error: sub_elem_len=%zu, sta_info_len=%zu",
+					   sub_elem_len, sta_info_len);
+			goto out;
+		}
+
+		pos += sta_info_len + 4;
+		sub_elem_len -= sta_info_len + 2;
+
+		/*
+		 * The STA Profile field for an Add Link operation consists
+		 * of all the elements and fields that would be included in
+		 * the STA Profile field for that non-AP STA in a
+		 * Reassociation Request frame (see IEEE P802.11bn,
+		 * 37.16.6.2), i.e., a 2-octet Capability Information field
+		 * followed by elements, without inheritance.
+		 */
+		if (sub_elem_len < 2) {
+			if (show_errors)
+				wpa_printf(MSG_DEBUG,
+					   "MLD: missing capability info");
+			goto out;
+		}
+
+		pos += 2;
+		sub_elem_len -= 2;
+
+		if (sub_elem_len)
+			res = __ieee802_11_parse_elems(pos, sub_elem_len,
+						       elems, show_errors);
+		else
+			res = ParseOK;
+		break;
+	}
+
+out:
+	return res;
+}
+
+
 int ieee802_11_ie_count(const u8 *ies, size_t ies_len)
 {
 	const struct element *elem;

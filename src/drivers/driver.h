@@ -7090,6 +7090,79 @@ union wpa_event_data {
 		 * air.
 		 */
 		bool assoc_encrypted;
+
+		/**
+		 * smd - SMD (Seamless Mobility Domain) BSS transition
+		 * information (IEEE P802.11bn). Valid only when
+		 * smd.transition is set.
+		 */
+		struct smd_transition_info {
+			/**
+			 * transition - Indicates that this roam event is an
+			 * SMD BSS transition to a new AP MLD within the same
+			 * SMD, i.e., no (Re)Association Request/Response
+			 * frames are used and the ST preparation/execution
+			 * request/response frames are used instead (see
+			 * QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_TRANSITION).
+			 */
+			bool transition;
+
+			/**
+			 * per_ap_mld_ptk - PTK mode used for this SMD BSS
+			 * transition. false = Per-SMD PTK mode (the existing
+			 * PTK is reused; ptk_kck/ptk_kek in assoc_info are not
+			 * valid). true = Per-AP MLD PTK mode (a new PTK was
+			 * derived for the target AP MLD; ptk_kck/ptk_kek in
+			 * assoc_info carry the new KCK/KEK).
+			 */
+			bool per_ap_mld_ptk;
+
+			/**
+			 * st_prep_req - Complete ST preparation request frame
+			 * (Action frame body) used to update MSCS/SCS
+			 * descriptor elements and connection capabilities.
+			 */
+			const u8 *st_prep_req;
+
+			/**
+			 * st_prep_req_len - Length of st_prep_req in bytes
+			 */
+			size_t st_prep_req_len;
+
+			/**
+			 * st_prep_resp - Complete ST preparation response
+			 * frame (Action frame body) used to update MSCS/SCS
+			 * descriptor elements and connection capabilities.
+			 */
+			const u8 *st_prep_resp;
+
+			/**
+			 * st_prep_resp_len - Length of st_prep_resp in bytes
+			 */
+			size_t st_prep_resp_len;
+
+			/**
+			 * st_exec_req - Complete ST execution request frame
+			 * (Action frame body).
+			 */
+			const u8 *st_exec_req;
+
+			/**
+			 * st_exec_req_len - Length of st_exec_req in bytes
+			 */
+			size_t st_exec_req_len;
+
+			/**
+			 * st_exec_resp - Complete ST execution response frame
+			 * (Action frame body).
+			 */
+			const u8 *st_exec_resp;
+
+			/**
+			 * st_exec_resp_len - Length of st_exec_resp in bytes
+			 */
+			size_t st_exec_resp_len;
+		} smd;
 	} assoc_info;
 
 	/**
