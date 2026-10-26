@@ -682,10 +682,22 @@ struct wpabuf * wpas_pasn_build_auth_1(struct pasn_data *pasn,
 		goto fail;
 #endif /* CONFIG_IEEE80211R */
 	} else {
-		struct rsn_pmksa_cache_entry *pmksa;
+		struct rsn_pmksa_cache_entry *pmksa = NULL;
 
-		pmksa = pmksa_cache_get(pasn->pmksa, pasn->peer_addr,
-					pasn->own_addr, NULL, NULL, pasn->akmp);
+		/* For SMD, try SMD ID first for PMKSA lookup */
+		if (pasn->smd_ie &&
+		    wpabuf_len(pasn->smd_ie) >= 3 + ETH_ALEN) {
+			const u8 *smd_id =
+				wpabuf_head_u8(pasn->smd_ie) + 3;
+
+			pmksa = pmksa_cache_get(pasn->pmksa, smd_id,
+						pasn->own_addr,
+						NULL, NULL, pasn->akmp);
+		}
+		if (!pmksa)
+			pmksa = pmksa_cache_get(pasn->pmksa, pasn->peer_addr,
+						pasn->own_addr,
+						NULL, NULL, pasn->akmp);
 
 		wpa_printf(MSG_DEBUG, "PASN: PMKSA: akmp=0x%x, found=0x%x",
 			   pasn->akmp, pmksa ? pmksa->akmp : 0);
@@ -958,6 +970,11 @@ void wpa_pasn_reset(struct pasn_data *pasn)
 	wpabuf_free(pasn->security_profile);
 	pasn->security_profile = NULL;
 
+	wpabuf_free(pasn->smd_ie);
+	pasn->smd_ie = NULL;
+	pasn->smd_per_ap_ptk = false;
+	pasn->smd_kdk_len = 0;
+
 	wpabuf_free(pasn->frame);
 	pasn->frame = NULL;
 }
@@ -980,6 +997,12 @@ static int wpas_pasn_set_pmk(struct pasn_data *pasn,
 		pasn->pmk_len = WPA_PASN_PMK_LEN;
 		os_memcpy(pasn->pmk, pasn_default_pmk,
 			  sizeof(pasn_default_pmk));
+
+		/* For SMD per-AP PTK mode, set smd_kdk_len to match the
+		 * PMK length now that it is known. */
+		if (pasn->smd_per_ap_ptk)
+			pasn->smd_kdk_len = pasn->pmk_len;
+
 		return 0;
 	}
 
@@ -998,7 +1021,7 @@ static int wpas_pasn_set_pmk(struct pasn_data *pasn,
 
 	if (rsn_data->num_pmkid) {
 		int ret;
-		struct rsn_pmksa_cache_entry *pmksa;
+		struct rsn_pmksa_cache_entry *pmksa = NULL;
 		const u8 *pmkid = NULL;
 
 		if (pasn->custom_pmkid_valid) {
@@ -1014,15 +1037,31 @@ static int wpas_pasn_set_pmk(struct pasn_data *pasn,
 			pmkid = rsn_data->pmkid;
 		}
 
-		pmksa = pmksa_cache_get(pasn->pmksa, pasn->peer_addr,
-					pasn->own_addr,
-					pmkid, NULL, pasn->akmp);
+		/* For SMD, try SMD ID first for PMKSA lookup */
+		if (pasn->smd_ie &&
+		    wpabuf_len(pasn->smd_ie) >= 3 + ETH_ALEN) {
+			const u8 *smd_id =
+				wpabuf_head_u8(pasn->smd_ie) + 3;
+
+			pmksa = pmksa_cache_get(pasn->pmksa, smd_id,
+						pasn->own_addr,
+						pmkid, NULL, pasn->akmp);
+		}
+		if (!pmksa)
+			pmksa = pmksa_cache_get(pasn->pmksa, pasn->peer_addr,
+						pasn->own_addr,
+						pmkid, NULL, pasn->akmp);
 		if (pmksa) {
 			wpa_printf(MSG_DEBUG, "PASN: Using PMKSA");
 
 			pasn->pmk_len = pmksa->pmk_len;
 			os_memcpy(pasn->pmk, pmksa->pmk, pmksa->pmk_len);
 			pasn->using_pmksa = true;
+
+			/* For SMD per-AP PTK mode, set smd_kdk_len to
+			 * match the PMK length now that it is known. */
+			if (pasn->smd_per_ap_ptk)
+				pasn->smd_kdk_len = pasn->pmk_len;
 
 			return 0;
 		}
@@ -1046,14 +1085,28 @@ static int wpas_pasn_set_pmk(struct pasn_data *pasn,
 		pasn->pmk_len = pasn->sae.pmk_len;
 		os_memcpy(pasn->pmk, pasn->sae.pmk, pasn->pmk_len);
 
-		pasn->pmksa_entry = pmksa_cache_add(pasn->pmksa, pasn->pmk,
-						    pasn->pmk_len,
-						    pasn->sae.pmkid,
-						    NULL, 0, pasn->peer_addr,
-						    pasn->own_addr,
-						    pasn->network_ctx,
-						    pasn->akmp, NULL,
-						    pasn->auth_alg);
+		/* For SMD per-AP PTK mode, set smd_kdk_len to match the
+		 * PMK length now that it is known. */
+		if (pasn->smd_per_ap_ptk)
+			pasn->smd_kdk_len = pasn->pmk_len;
+
+		/*
+		 * When SMD is active, the PMKSA cache entry is added keyed
+		 * by the SMD ID once EPPKE auth completes (see
+		 * wpas_pasn_auth_rx()). Skip adding it here keyed by the AP
+		 * MLD address to avoid a duplicate entry for the same PMK.
+		 */
+		if (!pasn->smd_ie)
+			pasn->pmksa_entry = pmksa_cache_add(pasn->pmksa,
+							    pasn->pmk,
+							    pasn->pmk_len,
+							    pasn->sae.pmkid,
+							    NULL, 0,
+							    pasn->peer_addr,
+							    pasn->own_addr,
+							    pasn->network_ctx,
+							    pasn->akmp, NULL,
+							    pasn->auth_alg);
 		return 0;
 	}
 #endif /* CONFIG_SAE */
@@ -1070,6 +1123,11 @@ static int wpas_pasn_set_pmk(struct pasn_data *pasn,
 			pasn->status = WLAN_STATUS_UNSPECIFIED_FAILURE;
 			return -1;
 		}
+
+		/* For SMD per-AP PTK mode, set smd_kdk_len to match the
+		 * PMK length now that it is known. */
+		if (pasn->smd_per_ap_ptk)
+			pasn->smd_kdk_len = pasn->pmk_len;
 
 		return 0;
 	}
@@ -1554,7 +1612,14 @@ int wpas_parse_pasn_frame(struct pasn_data *pasn, u16 auth_type,
 			      wpabuf_head(secret), wpabuf_len(secret),
 			      &pasn->ptk, pasn->akmp, pasn->cipher,
 			      pasn->kdk_len, pasn->kek_len, &pasn->hash_alg,
-			      pasn->auth_alg == WLAN_AUTH_EPPKE);
+			      pasn->auth_alg == WLAN_AUTH_EPPKE,
+			      pasn->smd_kdk_len,
+			      pasn->smd_ie &&
+			      wpabuf_len(pasn->smd_ie) >= 3 + ETH_ALEN ?
+			      wpabuf_head_u8(pasn->smd_ie) + 3 : NULL,
+			      pasn->smd_ie &&
+			      wpabuf_len(pasn->smd_ie) >= 3 + ETH_ALEN ?
+			      ETH_ALEN : 0);
 	if (ret) {
 		wpa_printf(MSG_DEBUG, "PASN: Failed to derive PTK");
 		goto fail;

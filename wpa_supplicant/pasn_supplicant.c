@@ -826,6 +826,23 @@ static int wpas_eppke_set_rsne(struct wpa_supplicant *wpa_s,
 {
 	u8 rsne[257];
 	int rsne_len;
+	struct rsn_pmksa_cache_entry *smd_pmksa = NULL;
+	struct rsn_pmksa_cache_entry *orig_pmksa = NULL;
+
+	if (wpas_smd_sta_supported(wpa_s) && wpa_s->sme.ext_smd_ie &&
+	    wpabuf_len(wpa_s->sme.ext_smd_ie) >= 3 + ETH_ALEN) {
+		const u8 *smd_id = wpabuf_head_u8(wpa_s->sme.ext_smd_ie) + 3;
+
+		smd_pmksa = pmksa_cache_get(wpa_sm_get_pmksa_cache(wpa_s->wpa),
+					    smd_id, awork->own_addr,
+					    NULL, NULL, awork->akmp);
+		if (smd_pmksa) {
+			orig_pmksa = wpa_sm_get_cur_pmksa(wpa_s->wpa);
+			wpa_sm_set_cur_pmksa(wpa_s->wpa, smd_pmksa);
+			wpa_printf(MSG_DEBUG,
+				   "EPPKE: Using SMD ID-based PMKSA for RSNE");
+		}
+	}
 
 	rsne_len = wpa_external_auth_add_rsne(wpa_s->wpa,
 					      rsne, sizeof(rsne),
@@ -834,6 +851,10 @@ static int wpas_eppke_set_rsne(struct wpa_supplicant *wpa_s,
 					      awork->group_mgmt_cipher,
 					      awork->rsn_capab,
 					      sme_get_ext_auth_pmkid(wpa_s));
+
+	if (smd_pmksa)
+		wpa_sm_set_cur_pmksa(wpa_s->wpa, orig_pmksa);
+
 	if (rsne_len < 0) {
 		wpa_printf(MSG_DEBUG, "EPPKE: Failed to build RSNE");
 		return -1;
@@ -1109,6 +1130,45 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 
 			wpas_pasn_sec_prof_eppke(wpa_s, pasn, awork, bss);
 
+			if (wpas_smd_sta_supported(wpa_s))
+				capab |= BIT_ULL(WLAN_RSNX_CAPAB_SMD);
+
+			/*
+			 * For SMD-level EPPKE external auth, store the SMD
+			 * Identifier for PTK derivation and configure
+			 * SMD-KDK derivation if per-AP PTK mode is active.
+			 * pasn->smd_ie is only used locally as the source of
+			 * the SMD Identifier and is not sent over the air.
+			 */
+			if (wpas_smd_sta_supported(wpa_s) &&
+			    wpa_s->sme.ext_smd_ie &&
+			    wpabuf_len(wpa_s->sme.ext_smd_ie) >= 3 + ETH_ALEN) {
+				const u8 *smd_id =
+					wpabuf_head_u8(wpa_s->sme.ext_smd_ie) + 3;
+				bool per_ap_ptk = false;
+
+				if (wpabuf_len(wpa_s->sme.ext_smd_ie) >=
+				    3 + ETH_ALEN + 1) {
+					u8 smd_capa =
+						wpabuf_head_u8(wpa_s->sme.ext_smd_ie)[3 + ETH_ALEN];
+					per_ap_ptk = !!(smd_capa &
+							WLAN_SMD_CAPA_PTK_MODE);
+				}
+
+				if (pasn_set_smd_ie(
+					    pasn,
+					    wpabuf_head(wpa_s->sme.ext_smd_ie),
+					    wpabuf_len(wpa_s->sme.ext_smd_ie)) == 0)
+					wpa_printf(MSG_DEBUG,
+						   "EPPKE: SMD Identifier available for external auth PTK derivation");
+
+				if (per_ap_ptk) {
+					pasn->smd_per_ap_ptk = true;
+					wpa_printf(MSG_DEBUG,
+						   "EPPKE: Configured SMD-KDK derivation for SMD ID "
+						   MACSTR, MAC2STR(smd_id));
+				}
+			}
 		}
 	}
 #endif /* CONFIG_ENC_ASSOC */
@@ -1526,8 +1586,52 @@ int wpas_pasn_auth_rx(struct wpa_supplicant *wpa_s,
 			os_memcpy(wpa_s->sme.sae.pmkid, pasn->sae.pmkid,
 				  PMKID_LEN);
 #endif /* CONFIG_SME */
-			wpa_sm_set_pmk(wpa_s->wpa, pasn->pmk, pasn->pmk_len,
-				       pasn->sae.pmkid, NULL, pasn->group);
+			/*
+			 * Store PMKSA keyed by SMD ID when SMD is active,
+			 * otherwise use the normal path (NULL bssid).
+			 */
+			if (wpas_smd_sta_supported(wpa_s) &&
+			    wpa_s->sme.ext_smd_ie &&
+			    wpabuf_len(wpa_s->sme.ext_smd_ie) >= 3 + ETH_ALEN) {
+				const u8 *smd_id =
+					wpabuf_head_u8(wpa_s->sme.ext_smd_ie) + 3;
+
+				wpa_sm_set_pmk(wpa_s->wpa, pasn->pmk,
+					       pasn->pmk_len,
+					       pasn->sae.pmkid, smd_id,
+					       pasn->group);
+				wpa_printf(MSG_DEBUG,
+					   "EPPKE: Stored PMKSA keyed by SMD ID "
+					   MACSTR, MAC2STR(smd_id));
+			} else {
+				wpa_sm_set_pmk(wpa_s->wpa, pasn->pmk,
+					       pasn->pmk_len,
+					       pasn->sae.pmkid, NULL,
+					       pasn->group);
+			}
+
+			/*
+			 * For SMD per-AP PTK mode, send the derived SMD-KDK
+			 * to the driver before the PTK is zeroed.
+			 */
+			if (pasn->smd_per_ap_ptk &&
+			    pasn->ptk.smd_kdk_len > 0 &&
+			    wpa_s->driver &&
+			    wpa_s->driver->set_smd_info) {
+				int r = wpa_s->driver->set_smd_info(
+					wpa_s->drv_priv,
+					pasn->ptk.smd_kdk,
+					pasn->ptk.smd_kdk_len);
+
+				if (r < 0)
+					wpa_printf(MSG_WARNING,
+						   "EPPKE: Failed to send SMD-KDK to driver (len=%zu)",
+						   pasn->ptk.smd_kdk_len);
+				else
+					wpa_printf(MSG_DEBUG,
+						   "EPPKE: Sent SMD-KDK to driver (len=%zu)",
+						   pasn->ptk.smd_kdk_len);
+			}
 		}
 	}
 

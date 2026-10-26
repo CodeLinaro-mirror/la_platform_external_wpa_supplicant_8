@@ -1849,6 +1849,8 @@ static void wpa_config_write_global(FILE *f, struct wpa_config *config)
 		fprintf(f, "pr_preferred_role=%d\n", config->pr_preferred_role);
 	if (config->security_profiles != DEFAULT_SECURITY_PROFILES)
 		fprintf(f, "security_profiles=%d\n", config->security_profiles);
+	if (config->smd_enabled != DEFAULT_SMD_ENABLED)
+		fprintf(f, "smd_enabled=%d\n", config->smd_enabled);
 
 #ifdef CONFIG_PASN
 	if (config->pasn_groups) {

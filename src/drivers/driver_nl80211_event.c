@@ -3618,6 +3618,7 @@ static void qca_nl80211_external_auth(struct wpa_driver_nl80211_data *drv,
 	struct external_auth *ea;
 	enum qca_wlan_vendor_external_auth_action act;
 	char mld_addr[50];
+	char smd_id_str[32];
 	struct nlattr *tb[QCA_WLAN_VENDOR_ATTR_MAX + 1];
 
 	if (nla_parse(tb, QCA_WLAN_VENDOR_ATTR_EXTERNAL_AUTH_MAX,
@@ -3679,14 +3680,26 @@ static void qca_nl80211_external_auth(struct wpa_driver_nl80211_data *drv,
 			    MAC2STR(ea->mld_addr));
 	}
 
+	smd_id_str[0] = '\0';
+	if (tb[QCA_WLAN_VENDOR_ATTR_EXTERNAL_AUTH_AP_SMD_ID] &&
+	    nla_len(tb[QCA_WLAN_VENDOR_ATTR_EXTERNAL_AUTH_AP_SMD_ID]) ==
+	    ETH_ALEN) {
+		ea->smd_id = nla_data(
+			tb[QCA_WLAN_VENDOR_ATTR_EXTERNAL_AUTH_AP_SMD_ID]);
+		os_snprintf(smd_id_str, sizeof(smd_id_str), ", SMD ID=" MACSTR,
+			    MAC2STR(ea->smd_id));
+		wpa_printf(MSG_DEBUG, "nl80211: SMD ID=" MACSTR,
+			   MAC2STR(ea->smd_id));
+	}
+
 	wpa_printf(MSG_DEBUG,
 		   "nl80211: %s: %u, AKM=0x%x, SSID=%s, auth algo=%d, pairwise_cipher=%u, group_cipher=%u, group_mgmt_cipher=%u, rsn_capab=0x%x, BSSID="
-		   MACSTR "%s",
+		   MACSTR "%s%s",
 		   __func__, ea->action, ea->key_mgmt_suite,
 		   wpa_ssid_txt(ea->ssid, ea->ssid_len),
 		   ea->auth_alg, ea->pairwise_cipher, ea->group_cipher,
 		   ea->group_mgmt_cipher, ea->rsn_capab,
-		   MAC2STR(ea->bssid), mld_addr);
+		   MAC2STR(ea->bssid), mld_addr, smd_id_str);
 	drv->qca_vendor_ext_auth = 1;
 	wpa_supplicant_event(drv->ctx, EVENT_EXTERNAL_AUTH, &event);
 }

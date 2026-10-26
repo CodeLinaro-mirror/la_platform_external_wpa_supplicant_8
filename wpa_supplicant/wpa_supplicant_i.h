@@ -1184,6 +1184,26 @@ struct wpa_supplicant {
 		u16 ext_rsn_capab;
 		u8 ext_rsnxe[257];
 		size_t ext_rsnxe_len;
+
+		/*
+		 * smd_ie - SMD Information element of the AP currently being
+		 * associated with (SMD-level authentication/association) via
+		 * the internal (SME-in-supplicant) authentication path, or
+		 * NULL if the AP is not part of an SMD, or SMD support is
+		 * disabled. Stored as the full element (including the EID,
+		 * length, and EID extension octets).
+		 */
+		struct wpabuf *smd_ie;
+
+		/*
+		 * ext_smd_ie - Same as smd_ie, but for SMD-level
+		 * authentication triggered by the driver via external
+		 * authentication (external_auth::smd_id). Kept separate from
+		 * smd_ie so that an external authentication attempt (e.g.,
+		 * for a different SSID/BSS) cannot affect the SMD state of
+		 * an already active internal-auth connection.
+		 */
+		struct wpabuf *ext_smd_ie;
 	} sme;
 #endif /* CONFIG_SME */
 
@@ -2315,6 +2335,7 @@ bool wpas_eppke_ap_rsnx_capab(struct wpa_supplicant *wpa_s,
 			      struct wpa_bss *bss, unsigned int capab);
 
 bool wpas_security_profile_active(struct wpa_supplicant *wpa_s);
+bool wpas_smd_sta_supported(struct wpa_supplicant *wpa_s);
 
 /*
  * Security Profile element helper functions (wpa_supplicant.c).

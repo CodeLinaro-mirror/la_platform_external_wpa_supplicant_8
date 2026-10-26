@@ -4450,6 +4450,60 @@ no_pfs:
 					data->assoc_info.resp_ies_len);
 #endif /* CONFIG_NO_ROBUST_AV */
 
+	/* Set SMD address for PTK derivation based on the SMD Information
+	 * element advertised in the AP's Beacon/Probe Response. The SMD
+	 * Information element is not required to be present in the
+	 * (Re)Association Request/Response frames for the non-11bi
+	 * (unencrypted association) case, so it must be looked up from the
+	 * BSS entry (Beacon/Probe Response) instead of the assoc IEs.
+	 * SMD-level association is confirmed by checking this STA's own
+	 * RSNXE SMD bit (bit 37) as actually transmitted in the
+	 * (Re)Association Request frame (802.11bn D2.0, 37.34). */
+	if (wpas_smd_sta_supported(wpa_s) && bssid_known &&
+	    data->assoc_info.req_ies) {
+		struct wpa_bss *smd_bss =
+			wpa_bss_get_bssid_latest(wpa_s, bssid);
+		const u8 *smd_ie = smd_bss ?
+			wpa_bss_get_ie_ext(smd_bss, WLAN_EID_EXT_SMD_INFO) :
+			NULL;
+		const u8 *own_rsnxe = get_ie(data->assoc_info.req_ies,
+					     data->assoc_info.req_ies_len,
+					     WLAN_EID_RSNX);
+		if (smd_ie && smd_ie[1] >= 1 + ETH_ALEN &&
+		    ieee802_11_rsnx_capab(own_rsnxe, WLAN_RSNX_CAPAB_SMD)) {
+			const u8 *smd_id = smd_ie + 3; /* SMD Identifier */
+			bool per_ap_ptk = false;
+			if (smd_ie[1] >= 1 + ETH_ALEN + 1) {
+				u8 smd_capa = smd_ie[3 + ETH_ALEN];
+				per_ap_ptk = !!(smd_capa &
+						WLAN_SMD_CAPA_PTK_MODE);
+			}
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"SMD: Confirmed SMD-level association with SMD ID "
+				MACSTR
+				" (own RSNXE SMD bit set in assoc req, SMD IE from Beacon/ProbeResp)",
+				MAC2STR(smd_id));
+			wpa_sm_set_smd_addr(wpa_s->wpa, smd_id, per_ap_ptk);
+#ifdef CONFIG_SME
+			wpabuf_free(wpa_s->sme.smd_ie);
+			wpa_s->sme.smd_ie = wpabuf_alloc_copy(
+				smd_ie, 2 + smd_ie[1]);
+#endif /* CONFIG_SME */
+		} else {
+			wpa_sm_set_smd_addr(wpa_s->wpa, NULL, false);
+#ifdef CONFIG_SME
+			wpabuf_free(wpa_s->sme.smd_ie);
+			wpa_s->sme.smd_ie = NULL;
+#endif /* CONFIG_SME */
+		}
+	} else {
+		wpa_sm_set_smd_addr(wpa_s->wpa, NULL, false);
+#ifdef CONFIG_SME
+		wpabuf_free(wpa_s->sme.smd_ie);
+		wpa_s->sme.smd_ie = NULL;
+#endif /* CONFIG_SME */
+	}
+
 	return 0;
 }
 
@@ -4458,7 +4512,7 @@ static int wpa_supplicant_assoc_update_ie(struct wpa_supplicant *wpa_s)
 {
 	const u8 *bss_wpa = NULL, *bss_rsn = NULL, *bss_rsnx = NULL;
 	const u8 *rsnoe, *rsno2e, *rsnxoe;
-	const u8 *sec_prof;
+	const u8 *sec_prof, *smd_ie;
 
 	if (!wpa_s->current_bss || !wpa_s->current_ssid)
 		return -1;
@@ -4478,6 +4532,7 @@ static int wpa_supplicant_assoc_update_ie(struct wpa_supplicant *wpa_s)
 				       RSNXE_OVERRIDE_IE_VENDOR_TYPE);
 	sec_prof = wpa_bss_get_ie_ext(wpa_s->current_bss,
 				      WLAN_EID_EXT_SECURITY_PROFILE);
+	smd_ie = wpa_bss_get_ie_ext(wpa_s->current_bss, WLAN_EID_EXT_SMD_INFO);
 
 	if (wpa_sm_set_ap_wpa_ie(wpa_s->wpa, bss_wpa,
 				 bss_wpa ? 2 + bss_wpa[1] : 0) ||
@@ -4492,7 +4547,9 @@ static int wpa_supplicant_assoc_update_ie(struct wpa_supplicant *wpa_s)
 	    wpa_sm_set_ap_rsnxe_override(wpa_s->wpa, rsnxoe,
 					 rsnxoe ? 2 + rsnxoe[1] : 0) ||
 	    wpa_sm_set_ap_security_profile(wpa_s->wpa, sec_prof,
-					   sec_prof ? 2 + sec_prof[1] : 0))
+					   sec_prof ? 2 + sec_prof[1] : 0) ||
+	    wpa_sm_set_ap_smd_info_ie(wpa_s->wpa, smd_ie,
+				     smd_ie ? 2 + smd_ie[1] : 0))
 		return -1;
 
 	return 0;

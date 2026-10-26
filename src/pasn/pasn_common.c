@@ -39,6 +39,7 @@ void pasn_data_deinit(struct pasn_data *pasn)
 	wpabuf_free(pasn->auth1);
 	os_free(pasn->dec_pw_id);
 	wpabuf_free(pasn->security_profile);
+	wpabuf_free(pasn->smd_ie);
 	bin_clear_free(pasn, sizeof(struct pasn_data));
 }
 
@@ -257,6 +258,26 @@ int pasn_set_security_profile(struct pasn_data *pasn, const u8 *sp,
 
 	wpa_printf(MSG_DEBUG,
 		   "PASN: Security Profile element set (len=%zu)", sp_len);
+	return 0;
+}
+
+
+int pasn_set_smd_ie(struct pasn_data *pasn, const u8 *smd_ie,
+		    size_t smd_ie_len)
+{
+	if (!pasn || !smd_ie || !smd_ie_len)
+		return -1;
+
+	wpabuf_free(pasn->smd_ie);
+	pasn->smd_ie = wpabuf_alloc_copy(smd_ie, smd_ie_len);
+	if (!pasn->smd_ie) {
+		wpa_printf(MSG_ERROR,
+			   "PASN: SMD Information element memory allocation failed");
+		return -1;
+	}
+
+	wpa_printf(MSG_DEBUG,
+		   "PASN: SMD Information element set (len=%zu)", smd_ie_len);
 	return 0;
 }
 

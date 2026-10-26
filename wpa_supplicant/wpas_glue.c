@@ -495,6 +495,11 @@ static int wpa_get_beacon_ie(struct wpa_supplicant *wpa_s)
 		if (wpa_sm_set_ap_security_profile(wpa_s->wpa, ie,
 						   ie ? 2 + ie[1] : 0))
 			ret = -1;
+
+		ie = wpa_bss_get_ie_ext(curr, WLAN_EID_EXT_SMD_INFO);
+		if (wpa_sm_set_ap_smd_info_ie(wpa_s->wpa, ie,
+					      ie ? 2 + ie[1] : 0))
+			ret = -1;
 	} else {
 		ret = -1;
 	}
@@ -1555,6 +1560,19 @@ static void wpa_supplicant_sae_pw_id_change(void *_wpa_s,
 #endif /* CONFIG_NO_CONFIG_WRITE */
 }
 
+
+static int wpa_supplicant_set_smd_info(void *_wpa_s, const u8 *smd_kdk,
+				       size_t smd_kdk_len)
+{
+	struct wpa_supplicant *wpa_s = _wpa_s;
+
+	if (!wpa_s->driver->set_smd_info)
+		return -1;
+
+	return wpa_s->driver->set_smd_info(wpa_s->drv_priv, smd_kdk,
+					   smd_kdk_len);
+}
+
 #endif /* CONFIG_NO_WPA */
 
 
@@ -1626,6 +1644,7 @@ int wpa_supplicant_init_wpa(struct wpa_supplicant *wpa_s)
 	ctx->notify_pmksa_cache_entry = wpa_supplicant_notify_pmksa_cache_entry;
 	ctx->ssid_verified = wpa_supplicant_ssid_verified;
 	ctx->sae_pw_id_change = wpa_supplicant_sae_pw_id_change;
+	ctx->set_smd_info = wpa_supplicant_set_smd_info;
 
 	wpa_s->wpa = wpa_sm_init(ctx);
 	if (wpa_s->wpa == NULL) {

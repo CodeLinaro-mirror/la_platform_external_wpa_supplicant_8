@@ -1225,13 +1225,24 @@ void wpa_supplicant_set_state(struct wpa_supplicant *wpa_s,
 	if (state == WPA_COMPLETED && wpa_s->new_connection) {
 		struct wpa_ssid *ssid = wpa_s->current_ssid;
 		int fils_hlp_sent = 0;
-		char mld_addr[50];
+		char mld_addr[80];
 
 		mld_addr[0] = '\0';
 		if (wpa_s->valid_links)
 			os_snprintf(mld_addr, sizeof(mld_addr),
 				    " ap_mld_addr=" MACSTR,
 				    MAC2STR(wpa_s->ap_mld_addr));
+#ifdef CONFIG_SME
+		if (wpa_s->sme.smd_ie &&
+		    wpabuf_len(wpa_s->sme.smd_ie) >= 3 + ETH_ALEN) {
+			const u8 *smd_id =
+				wpabuf_head_u8(wpa_s->sme.smd_ie) + 3;
+			size_t used = os_strlen(mld_addr);
+
+			os_snprintf(mld_addr + used, sizeof(mld_addr) - used,
+				    " smd_id=" MACSTR, MAC2STR(smd_id));
+		}
+#endif /* CONFIG_SME */
 
 #ifdef CONFIG_SME
 		if ((wpa_s->drv_flags & WPA_DRIVER_FLAGS_SME) &&
@@ -2756,6 +2767,9 @@ int wpa_supplicant_set_suites(struct wpa_supplicant *wpa_s,
 #endif /* CONFIG_PMKSA_PRIVACY */
 
 	wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_SECURITY_PROFILE_ACTIVE, false);
+
+	wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_SMD_IMPLEMENTED,
+			 wpas_smd_sta_supported(wpa_s) ? 1 : 0);
 
 	/*
 	 * Security Profile element - profile selection (IEEE P802.11bn/D2.0,
@@ -4648,15 +4662,42 @@ static u8 * wpas_populate_assoc_ies(
 		if (wpa_key_mgmt_fils(ssid->key_mgmt))
 			cache_id = wpa_bss_get_fils_cache_id(bss);
 #endif /* CONFIG_FILS */
-		if (pmksa_cache_set_current(wpa_s->wpa, NULL, addr,
-					    ssid, try_opportunistic,
-					    cache_id, 0,
-					    wpa_s->wpa_state >=
-					    WPA_ASSOCIATED) == 0) {
-			eapol_sm_notify_pmkid_attempt(wpa_s->eapol);
+		{
+			int pmksa_found = -1;
+
+			if (bss && wpas_smd_sta_supported(wpa_s)) {
+				const u8 *smd_ie;
+
+				smd_ie = wpa_bss_get_ie_ext(
+					bss, WLAN_EID_EXT_SMD_INFO);
+				if (smd_ie && smd_ie[1] >= 1 + ETH_ALEN) {
+					const u8 *smd_id = smd_ie + 3;
+
+					wpa_printf(MSG_DEBUG,
+						   "WPA: Trying PMKSA lookup with SMD ID "
+						   MACSTR " first",
+						   MAC2STR(smd_id));
+					pmksa_found = pmksa_cache_set_current(
+						wpa_s->wpa, NULL, smd_id, ssid,
+						try_opportunistic, cache_id, 0,
+						wpa_s->wpa_state >= WPA_ASSOCIATED);
+				}
+			}
+
+			if (pmksa_found != 0) {
+				wpa_printf(MSG_DEBUG,
+					   "WPA: PMKSA lookup with SMD ID failed or no SMD, trying AP addr");
+				pmksa_found = pmksa_cache_set_current(
+					wpa_s->wpa, NULL, addr, ssid,
+					try_opportunistic, cache_id, 0,
+					wpa_s->wpa_state >= WPA_ASSOCIATED);
+			}
+
+			if (pmksa_found == 0) {
 #if defined(CONFIG_SAE) || defined(CONFIG_FILS)
-			pmksa_cached = 1;
+				pmksa_cached = 1;
 #endif /* CONFIG_SAE || CONFIG_FILS */
+			}
 		}
 		wpa_ie_len = max_wpa_ie_len;
 		if (wpa_supplicant_set_suites(wpa_s, bss, ssid,
@@ -5885,6 +5926,7 @@ static void wpas_start_assoc_cb(struct wpa_radio_work *work, int deinit)
 #endif /* CONFIG_SAE */
 
 	params.security_profile_active = wpas_security_profile_active(wpa_s);
+	params.smd_sta_active = wpas_smd_sta_supported(wpa_s);
 
 	ret = wpa_drv_associate(wpa_s, &params);
 	forced_memzero(psk, sizeof(psk));
@@ -11384,6 +11426,24 @@ bool wpas_security_profile_active(struct wpa_supplicant *wpa_s)
 		return true; /* wpa_supplicant-SME: always active */
 	/* driver-SME: only when driver advertises support */
 	return !!(wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SECURITY_PROFILE);
+}
+
+
+/**
+ * wpas_smd_sta_supported - Is SMD support enabled and available?
+ * @wpa_s: Pointer to wpa_supplicant data
+ *
+ * Returns true when SMD (Seamless Mobility Domain) functionality is
+ * enabled via the smd_enabled configuration parameter and the driver
+ * advertises support for it via WPA_DRIVER_FLAGS2_SMD_STA.
+ *
+ * Use this helper as the single gate for ALL SMD decision logic.
+ */
+bool wpas_smd_sta_supported(struct wpa_supplicant *wpa_s)
+{
+	if (!wpa_s->conf->smd_enabled)
+		return false;
+	return !!(wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SMD_STA);
 }
 
 

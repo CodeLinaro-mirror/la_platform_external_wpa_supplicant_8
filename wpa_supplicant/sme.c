@@ -853,9 +853,14 @@ static void sme_check_802_1x_pmksa_caching(struct wpa_supplicant *wpa_s,
 	struct rsn_pmksa_cache_entry *pmksa;
 	const u8 *peer_addr;
 	int key_mgmt;
+	struct wpabuf *smd_ie = external ? wpa_s->sme.ext_smd_ie :
+		wpa_s->sme.smd_ie;
 
 	peer_addr = sme_get_peer_addr(wpa_s, external);
 	key_mgmt = sme_get_key_mgmt(wpa_s, external);
+
+	if (smd_ie && wpabuf_len(smd_ie) >= 3 + ETH_ALEN)
+		peer_addr = wpabuf_head_u8(smd_ie) + 3;
 
 	if ((ssid->eap_over_auth_frame ||
 	     (wpas_security_profile_active(wpa_s) &&
@@ -3015,6 +3020,82 @@ void sme_external_auth_trigger(struct wpa_supplicant *wpa_s,
 		} else {
 			wpa_s->sme.ext_ml_auth = false;
 		}
+
+		wpabuf_free(wpa_s->sme.ext_smd_ie);
+		wpa_s->sme.ext_smd_ie = NULL;
+		if (wpas_smd_sta_supported(wpa_s) && ext_auth->smd_id) {
+			struct wpa_bss *bss;
+
+			/* Driver explicitly requests SMD-level authentication */
+			bss = wpa_bss_get_bssid_latest(wpa_s, ext_auth->bssid);
+			if (bss) {
+				const u8 *smd_rsnxe;
+				const u8 *smd_sp_rsnx = NULL;
+				size_t smd_sp_rsnx_len = 0;
+				bool smd_capab;
+
+				/*
+				 * SMD-level association requires both the
+				 * AP's and this STA's RSNXE SMD bit = 1
+				 * (802.11bn D2.0, 37.34).
+				 */
+				smd_rsnxe = wpa_bss_get_rsnxe(
+					wpa_s, bss, wpa_s->current_ssid, false);
+				smd_capab = ieee802_11_rsnx_capab(
+					smd_rsnxe, WLAN_RSNX_CAPAB_SMD);
+
+				if (!smd_capab && wpa_s->current_ssid &&
+				    wpas_security_profile_active(wpa_s)) {
+					const u8 *sp = wpa_bss_get_ie_ext(
+						bss,
+						WLAN_EID_EXT_SECURITY_PROFILE);
+
+					smd_sp_rsnx = security_profile_get_rsnx(
+						sp, &smd_sp_rsnx_len);
+					if (smd_sp_rsnx && smd_sp_rsnx_len >= 1)
+						smd_capab = ieee802_11_rsnx_capab_len(
+							smd_sp_rsnx,
+							smd_sp_rsnx_len,
+							WLAN_RSNX_CAPAB_SMD);
+				}
+
+				if (smd_capab) {
+					const u8 *smd_ie_ptr = wpa_bss_get_ie_ext(
+						bss, WLAN_EID_EXT_SMD_INFO);
+
+					if (smd_ie_ptr &&
+					    smd_ie_ptr[1] >= 1 + ETH_ALEN &&
+					    ether_addr_equal(
+						    smd_ie_ptr + 3,
+						    ext_auth->smd_id)) {
+						wpa_s->sme.ext_smd_ie =
+							wpabuf_alloc_copy(
+								smd_ie_ptr,
+								2 + smd_ie_ptr[1]);
+						wpa_printf(MSG_DEBUG,
+							   "SME: SMD-level external authentication with SMD ID "
+							   MACSTR,
+							   MAC2STR(ext_auth->smd_id));
+					}
+				}
+			}
+		}
+
+		/*
+		 * dot11SMDImplemented drives the SMD bit (WLAN_RSNX_CAPAB_SMD)
+		 * in this STA's own RSNXE (802.11bn D2.0, Table 9-408). For
+		 * the SME-in-supplicant path this is refreshed on every
+		 * connection attempt by wpa_supplicant_set_suites(), but that
+		 * function is not called for external authentication, so
+		 * sm->smd_implemented would otherwise keep whatever value was
+		 * left over from an earlier connection. Refresh it here so a
+		 * disabled smd_enabled configuration (or missing driver
+		 * support) reliably clears the SMD bit that gets included in
+		 * EAPOL-Key frames built via wpa_gen_rsnxe().
+		 */
+		wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_SMD_IMPLEMENTED,
+				 wpas_smd_sta_supported(wpa_s) ? 1 : 0);
+
 #ifdef CONFIG_ENC_ASSOC
 		if (ext_auth->auth_alg == WLAN_AUTH_EPPKE) {
 			if (sme_handle_eppke_external_auth_start(wpa_s,
@@ -3432,12 +3513,25 @@ static int sme_sae_auth(struct wpa_supplicant *wpa_s, u16 auth_transaction,
 }
 
 
-static int sme_sae_set_pmk(struct wpa_supplicant *wpa_s, const u8 *bssid)
+static int sme_sae_set_pmk(struct wpa_supplicant *wpa_s, const u8 *bssid,
+			   bool external)
 {
+	const u8 *pmksa_bssid = bssid;
+	struct wpabuf *smd_ie = external ? wpa_s->sme.ext_smd_ie :
+		wpa_s->sme.smd_ie;
 	wpa_printf(MSG_DEBUG,
 		   "SME: SAE completed - setting PMK for 4-way handshake");
+
+	if (smd_ie && wpabuf_len(smd_ie) >= 3 + ETH_ALEN) {
+		pmksa_bssid = wpabuf_head_u8(smd_ie) + 3;
+		wpa_printf(MSG_DEBUG,
+			   "SME: Using SMD identifier " MACSTR
+			   " as PMKSA AA for SMD-level authentication",
+			   MAC2STR(pmksa_bssid));
+	}
+
 	wpa_sm_set_pmk(wpa_s->wpa, wpa_s->sme.sae.pmk, wpa_s->sme.sae.pmk_len,
-		       wpa_s->sme.sae.pmkid, bssid, PASN_GROUP_NOT_SPECIFIED);
+		       wpa_s->sme.sae.pmkid, pmksa_bssid, PASN_GROUP_NOT_SPECIFIED);
 	if (wpa_s->conf->sae_pmkid_in_assoc) {
 		/* Update the own RSNE contents now that we have set the PMK
 		 * and added a PMKSA cache entry based on the successfully
@@ -3547,7 +3641,7 @@ void sme_external_auth_mgmt_rx(struct wpa_supplicant *wpa_s,
 		if (sme_sae_set_pmk(wpa_s,
 				    wpa_s->sme.ext_ml_auth ?
 				    wpa_s->sme.ext_auth_ap_mld_addr :
-				    wpa_s->sme.ext_auth_bssid) < 0)
+				    wpa_s->sme.ext_auth_bssid, true) < 0)
 			return;
 #ifdef CONFIG_ENC_ASSOC
 	} else if (le_to_host16(header->u.auth.auth_alg) == WLAN_AUTH_EPPKE) {
@@ -4088,6 +4182,9 @@ static void sme_process_802_1x_auth_response(struct wpa_supplicant *wpa_s,
 			u8 pmk[PMK_LEN_MAX];
 			size_t pmk_len;
 			size_t kdk_len;
+			size_t smd_kdk_len;
+			const u8 *smd_id = NULL;
+			size_t smd_id_len = 0;
 			static const u8 zero[6] = { 0 };
 			enum wpa_alg alg;
 			int pairwise_cipher;
@@ -4106,6 +4203,43 @@ static void sme_process_802_1x_auth_response(struct wpa_supplicant *wpa_s,
 
 			kdk_len = wpas_get_kdk_len(wpa_s);
 
+			/*
+			 * SMD_Identifier is included in the PTK derivation
+			 * KDF input whenever this STA is (re)associating to
+			 * an SMD-ME (802.11bn D2.0, 12.7.1.3), independent of
+			 * the PTK mode.
+			 *
+			 * For SMD per-AP PTK mode (capability bit 5), also
+			 * derive the SMD-KDK alongside the PTK so it can be
+			 * sent to the driver.
+			 */
+			smd_kdk_len = 0;
+			{
+				struct wpabuf *smd_ie = external ?
+					wpa_s->sme.ext_smd_ie :
+					wpa_s->sme.smd_ie;
+
+				if (wpas_smd_sta_supported(wpa_s) &&
+				    smd_ie &&
+				    wpabuf_len(smd_ie) >= 3 + ETH_ALEN) {
+					smd_id = wpabuf_head_u8(smd_ie) + 3;
+					smd_id_len = ETH_ALEN;
+
+					if (wpabuf_len(smd_ie) >=
+					    3 + ETH_ALEN + 1) {
+						u8 smd_capa_byte =
+							wpabuf_head_u8(smd_ie)[3 + ETH_ALEN];
+
+						if (smd_capa_byte &
+						    WLAN_SMD_CAPA_PTK_MODE) {
+							smd_kdk_len = PMK_LEN_MAX;
+							wpa_printf(MSG_DEBUG,
+								   "IEEE 802.1X: SMD per-AP PTK mode active, will derive SMD-KDK");
+						}
+					}
+				}
+			}
+
 			if (!wpa_s->auth_1x->dhss ||
 			    wpa_auth_802_1x_pmk_to_ptk(
 				    pmk, pmk_len, wpa_s->own_addr, peer_addr,
@@ -4114,7 +4248,8 @@ static void sme_process_802_1x_auth_response(struct wpa_supplicant *wpa_s,
 				    key_mgmt, pairwise_cipher,
 				    wpabuf_head(wpa_s->auth_1x->dhss),
 				    wpabuf_len(wpa_s->auth_1x->dhss),
-				    &ptk, kdk_len) < 0) {
+				    &ptk, kdk_len, smd_kdk_len,
+				    smd_id, smd_id_len) < 0) {
 				wpa_msg(wpa_s, MSG_INFO,
 					"SME: PTK derivation failed");
 				forced_memzero(pmk, PMK_LEN_MAX);
@@ -4135,6 +4270,26 @@ static void sme_process_802_1x_auth_response(struct wpa_supplicant *wpa_s,
 					"IEEE 802.1X: MIC validation failed");
 				forced_memzero(&ptk, sizeof(ptk));
 				goto fail;
+			}
+
+			/*
+			 * For SMD per-AP PTK mode, send the derived SMD-KDK
+			 * to the driver before the PTK is zeroed.
+			 */
+			if (smd_kdk_len > 0 && ptk.smd_kdk_len > 0 &&
+			    wpa_s->driver && wpa_s->driver->set_smd_info) {
+				int r = wpa_s->driver->set_smd_info(
+					wpa_s->drv_priv, ptk.smd_kdk,
+					ptk.smd_kdk_len);
+
+				if (r < 0)
+					wpa_printf(MSG_WARNING,
+						   "IEEE 802.1X: Failed to send SMD-KDK to driver (len=%zu)",
+						   ptk.smd_kdk_len);
+				else
+					wpa_printf(MSG_DEBUG,
+						   "IEEE 802.1X: Sent SMD-KDK to driver (len=%zu)",
+						   ptk.smd_kdk_len);
 			}
 
 			alg = wpa_cipher_to_alg(pairwise_cipher);
@@ -4390,7 +4545,7 @@ void sme_event_auth(struct wpa_supplicant *wpa_s, union wpa_event_data *data)
 		if (wpa_s->valid_links)
 			addr = wpa_s->ap_mld_addr;
 
-		if (sme_sae_set_pmk(wpa_s, addr) < 0)
+		if (sme_sae_set_pmk(wpa_s, addr, false) < 0)
 			return;
 	}
 #endif /* CONFIG_SAE */
@@ -5543,6 +5698,8 @@ void sme_clear_on_disassoc(struct wpa_supplicant *wpa_s)
 	wpa_s->sme.sae_token = NULL;
 	sae_clear_data(&wpa_s->sme.sae);
 #endif /* CONFIG_SAE */
+	wpabuf_free(wpa_s->sme.smd_ie);
+	wpa_s->sme.smd_ie = NULL;
 #ifdef CONFIG_IEEE80211R
 	if (wpa_s->sme.ft_ies || wpa_s->sme.ft_used)
 		sme_update_ft_ies(wpa_s, NULL, NULL, 0);
@@ -5557,6 +5714,8 @@ void sme_clear_on_disassoc(struct wpa_supplicant *wpa_s)
 void sme_deinit(struct wpa_supplicant *wpa_s)
 {
 	sme_clear_on_disassoc(wpa_s);
+	wpabuf_free(wpa_s->sme.ext_smd_ie);
+	wpa_s->sme.ext_smd_ie = NULL;
 #ifdef CONFIG_SAE
 	os_free(wpa_s->sme.sae_rejected_groups);
 	wpa_s->sme.sae_rejected_groups = NULL;

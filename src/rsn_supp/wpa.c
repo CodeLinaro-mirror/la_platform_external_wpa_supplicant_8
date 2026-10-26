@@ -435,7 +435,11 @@ static int wpa_supplicant_get_pmk(struct wpa_sm *sm,
 				sa = pmksa_cache_add(sm->pmksa,
 						     sm->pmk, pmk_len, NULL,
 						     NULL, 0,
-						     src_addr, sm->own_addr,
+						     (sm->smd_ptk &&
+						      !is_zero_ether_addr(sm->smd_addr))
+						     ? sm->smd_addr
+						     : src_addr,
+						     sm->own_addr,
 						     sm->network_ctx,
 						     sm->key_mgmt,
 						     fils_cache_id, 0);
@@ -724,7 +728,7 @@ static int wpa_derive_ptk(struct wpa_sm *sm, const unsigned char *src_addr,
 {
 	int ret;
 	const u8 *z = NULL, *ap_rsnxe;
-	size_t z_len = 0, kdk_len, ap_rsnxe_len;
+	size_t z_len = 0, kdk_len, smd_kdk_len, ap_rsnxe_len;
 	int akmp;
 
 	ap_rsnxe = wpa_sm_get_ap_rsnxe(sm, &ap_rsnxe_len);
@@ -751,21 +755,39 @@ static int wpa_derive_ptk(struct wpa_sm *sm, const unsigned char *src_addr,
 	}
 #endif /* CONFIG_OWE */
 
+	/* For SMD-level PTK derivation, add SMD Identifier to context */
+	if (sm->smd_ptk && !z) {
+		z = sm->smd_addr;
+		z_len = ETH_ALEN;
+	}
+
+	kdk_len = 0;
 	if (sm->force_kdk_derivation ||
 	    (sm->secure_ltf &&
 	     ieee802_11_rsnx_capab(ap_rsnxe, WLAN_RSNX_CAPAB_SECURE_LTF)))
 		kdk_len = WPA_KDK_MAX_LEN;
-	else
-		kdk_len = 0;
+
+	smd_kdk_len = 0;
+	if (sm->smd_per_ap_ptk)
+		smd_kdk_len = sm->pmk_len;
 
 	ret = wpa_pmk_to_ptk(sm->pmk, sm->pmk_len, "Pairwise key expansion",
 			     sm->own_addr, wpa_sm_get_auth_addr(sm), sm->snonce,
 			     key->key_nonce, ptk, akmp,
 			     sm->pairwise_cipher, z, z_len,
-			     kdk_len, sm->pasn_group);
+			     kdk_len, smd_kdk_len, NULL, 0,
+			     sm->pasn_group);
 	if (ret) {
 		wpa_printf(MSG_ERROR, "WPA: PTK derivation failed");
 		return ret;
+	}
+
+	if (sm->smd_per_ap_ptk && ptk->smd_kdk_len > 0) {
+		sm->smd_kdk_len = ptk->smd_kdk_len;
+		os_memcpy(sm->smd_kdk, ptk->smd_kdk, ptk->smd_kdk_len);
+		wpa_printf(MSG_DEBUG,
+			   "WPA: Derived SMD_KDK (len=%zu) for Per-AP MLD PTK mode",
+			   sm->smd_kdk_len);
 	}
 
 #ifdef CONFIG_PASN
@@ -2382,6 +2404,65 @@ static int wpa_supplicant_validate_ie(struct wpa_sm *sm,
 }
 
 
+static int wpa_supplicant_validate_smd_ie(struct wpa_sm *sm,
+					  struct wpa_eapol_ie_parse *ie)
+{
+	/*
+	 * SMD Information element inclusion/verification in EAPOL-Key msg 3/4
+	 * is gated on the non-AP STA's RSNXE SMD bit (as sent in msg 2, i.e.
+	 * sm->smd_implemented) AND the AP's RSNXE SMD bit (as advertised in
+	 * Beacon/ProbeResp) both being set to 1 (802.11bn D2.0, 12.7.6.4).
+	 *
+	 * The SMD Information element is an AP MLD-wide attribute (802.11bn
+	 * D2.0, 37.16.1.3.1: all APs/links affiliated with an AP MLD
+	 * advertise the same SMD Information element), so this validation is
+	 * called separately (see wpa_supplicant_process_3_of_4()) so that it
+	 * applies identically whether or not the connection is MLO -- unlike
+	 * the per-BSSID legacy RSNE/RSNXE checks in
+	 * wpa_supplicant_validate_ie(), which do not apply to MLO.
+	 */
+	if (sm->smd_implemented &&
+	    ieee802_11_rsnx_capab(sm->ap_rsnxe, WLAN_RSNX_CAPAB_SMD)) {
+		const u8 *msg3_smd = ie->smd_info;
+		size_t msg3_smd_len = ie->smd_info_len;
+		const char *smd_fail = NULL;
+
+		if (sm->ap_smd_info_ie && sm->ap_smd_info_ie_len > 0) {
+			if (!msg3_smd || msg3_smd_len == 0) {
+				smd_fail = "present in Beacon/Probe Response frame but absent in EAPOL-Key msg 3/4";
+			} else if (msg3_smd_len !=
+				   sm->ap_smd_info_ie_len ||
+				   os_memcmp(msg3_smd,
+					     sm->ap_smd_info_ie,
+					     sm->ap_smd_info_ie_len) !=
+				   0) {
+				smd_fail = "in EAPOL-Key msg 3/4 does not match Beacon/Probe Response frame";
+			} else {
+				wpa_dbg(sm->ctx->msg_ctx, MSG_DEBUG,
+					"SMD Information element in EAPOL-Key msg 3/4 matches Beacon/Probe Response frame");
+			}
+		} else if (msg3_smd && msg3_smd_len > 0) {
+			smd_fail = "present in EAPOL-Key msg 3/4 but absent in Beacon/Probe Response frame";
+		}
+
+		if (smd_fail) {
+			wpa_msg(sm->ctx->msg_ctx, MSG_INFO, "SMD Information element %s",
+				smd_fail);
+			wpa_hexdump(MSG_DEBUG,
+				    "SMD Information element in Beacon/Probe Response frame",
+				    sm->ap_smd_info_ie,
+				    sm->ap_smd_info_ie_len);
+			wpa_hexdump(MSG_DEBUG,
+				    "SMD Information element in EAPOL-Key msg 3/4",
+				    msg3_smd, msg3_smd_len);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+
 /**
  * wpa_supplicant_send_4_of_4 - Send message 4 of WPA/RSN 4-Way Handshake
  * @sm: Pointer to WPA state machine data from wpa_sm_init()
@@ -2776,6 +2857,22 @@ static void wpa_supplicant_process_3_of_4_wpa(struct wpa_sm *sm,
 	    wpa_supplicant_install_ptk(sm, key, KEY_FLAG_RX_TX))
 		goto failed;
 
+	if ((key_info & WPA_KEY_INFO_INSTALL) &&
+	    sm->smd_per_ap_ptk && sm->smd_kdk_len > 0 &&
+	    sm->ctx && sm->ctx->set_smd_info) {
+		int r = sm->ctx->set_smd_info(sm->ctx->ctx, sm->smd_kdk,
+					      sm->smd_kdk_len);
+
+		if (r < 0)
+			wpa_printf(MSG_WARNING,
+				   "SMD: Failed to send SMD_KDK to driver (len=%zu)",
+				   sm->smd_kdk_len);
+		else
+			wpa_printf(MSG_DEBUG,
+				   "SMD: Sent SMD_KDK to driver (len=%zu)",
+				   sm->smd_kdk_len);
+	}
+
 	if (key_info & WPA_KEY_INFO_SECURE) {
 		wpa_sm_mlme_setprotection(
 			sm, sm->bssid, MLME_SETPROTECTION_PROTECT_TYPE_RX,
@@ -2972,6 +3069,15 @@ static void wpa_supplicant_process_3_of_4(struct wpa_sm *sm,
 	}
 
 	if (!mlo && wpa_supplicant_validate_ie(sm, sm->bssid, &ie) < 0)
+		goto failed;
+
+	/*
+	 * SMD Information element validation applies to both MLO and
+	 * non-MLO connections (see wpa_supplicant_validate_smd_ie() for
+	 * rationale), so this call is not gated on !mlo, unlike the legacy
+	 * per-BSSID IE checks in wpa_supplicant_validate_ie() above.
+	 */
+	if (wpa_supplicant_validate_smd_ie(sm, &ie) < 0)
 		goto failed;
 
 	if (wpa_handle_ext_key_id(sm, &ie))
@@ -4538,6 +4644,7 @@ void wpa_sm_deinit(struct wpa_sm *sm)
 	os_free(sm->ap_rsne_override_2);
 	os_free(sm->ap_rsnxe_override);
 	os_free(sm->ap_security_profile);
+	os_free(sm->ap_smd_info_ie);
 	for (i = 0; i < MAX_NUM_MLD_LINKS; i++) {
 		os_free(sm->mlo.links[i].ap_rsne);
 		os_free(sm->mlo.links[i].ap_rsnxe);
@@ -4727,6 +4834,11 @@ void wpa_sm_notify_disassoc(struct wpa_sm *sm)
 
 	sm->msg_3_of_4_ok = 0;
 	os_memset(sm->bssid, 0, ETH_ALEN);
+	sm->smd_ptk = false;
+	sm->smd_per_ap_ptk = false;
+	os_memset(sm->smd_addr, 0, ETH_ALEN);
+	os_memset(sm->smd_kdk, 0, sizeof(sm->smd_kdk));
+	sm->smd_kdk_len = 0;
 	sm->hash_alg = RSN_HASH_NOT_SPECIFIED;
 }
 
@@ -5265,6 +5377,9 @@ int wpa_sm_set_param(struct wpa_sm *sm, enum wpa_sm_conf_params param,
 		break;
 	case WPA_PARAM_SECURITY_PROFILE_ACTIVE:
 		sm->security_profile_active = !!value;
+		break;
+	case WPA_PARAM_SMD_IMPLEMENTED:
+		sm->smd_implemented = !!value;
 		break;
 	default:
 		break;
@@ -5994,6 +6109,43 @@ int wpa_sm_set_ap_security_profile(struct wpa_sm *sm, const u8 *elem,
 
 
 /**
+ * wpa_sm_set_ap_smd_info_ie - Set AP SMD Information element from Beacon/ProbeResp
+ * @sm: Pointer to WPA state machine data from wpa_sm_init()
+ * @ie: Pointer to IE data (starting from id), or NULL to clear
+ * @len: IE length
+ * Returns: 0 on success, -1 on failure
+ *
+ * Inform WPA state machine about the SMD Information element used in
+ * Beacon / Probe Response frame.  The copy is stored in
+ * sm->ap_smd_info_ie and compared against the element received in
+ * EAPOL-Key msg 3/4 and encrypted (Re)Association Response frames.
+ */
+int wpa_sm_set_ap_smd_info_ie(struct wpa_sm *sm, const u8 *ie, size_t len)
+{
+	if (!sm)
+		return -1;
+
+	os_free(sm->ap_smd_info_ie);
+	if (!ie || len == 0) {
+		wpa_dbg(sm->ctx->msg_ctx, MSG_DEBUG,
+			"RSN: Clearing AP SMD Information element");
+		sm->ap_smd_info_ie = NULL;
+		sm->ap_smd_info_ie_len = 0;
+	} else {
+		wpa_hexdump(MSG_DEBUG, "RSN: Set AP SMD Information element",
+			    ie, len);
+		sm->ap_smd_info_ie = os_memdup(ie, len);
+		if (!sm->ap_smd_info_ie)
+			return -1;
+
+		sm->ap_smd_info_ie_len = len;
+	}
+
+	return 0;
+}
+
+
+/**
  * wpa_sm_parse_own_wpa_ie - Parse own WPA/RSN IE
  * @sm: Pointer to WPA state machine data from wpa_sm_init()
  * @data: Pointer to data area for parsing results
@@ -6382,6 +6534,60 @@ unsigned int wpa_sm_get_key_mgmt(struct wpa_sm *sm)
 const u8 * wpa_sm_get_auth_addr(struct wpa_sm *sm)
 {
 	return sm->mlo.valid_links ? sm->mlo.ap_mld_addr : sm->bssid;
+}
+
+
+/**
+ * wpa_sm_set_smd_addr - Set SMD identifier for PTK derivation
+ * @sm: Pointer to WPA state machine data from wpa_sm_init()
+ * @smd_addr: SMD identifier (6-byte MAC address) or NULL to clear
+ * @per_ap_ptk: true if Per-AP MLD PTK mode (derive SMD_KDK), false for
+ *              Per-SMD PTK mode (no SMD_KDK)
+ *
+ * When @smd_addr is non-NULL, the SMD identifier is appended to the context
+ * of the PTK derivation formula (as per IEEE 802.11bn 37.15.5.3/37.15.5.4).
+ * For Per-AP MLD PTK mode, an SMD_KDK is also derived from the extended PTK
+ * derivation output.
+ */
+void wpa_sm_set_smd_addr(struct wpa_sm *sm, const u8 *smd_addr,
+			 bool per_ap_ptk)
+{
+	if (!sm)
+		return;
+	if (smd_addr) {
+		os_memcpy(sm->smd_addr, smd_addr, ETH_ALEN);
+		sm->smd_ptk = true;
+		sm->smd_per_ap_ptk = per_ap_ptk;
+		wpa_printf(MSG_DEBUG,
+			   "WPA: SMD-level PTK derivation: SMD identifier "
+			   MACSTR " mode=%s",
+			   MAC2STR(smd_addr),
+			   per_ap_ptk ? "Per-AP MLD PTK" : "Per-SMD PTK");
+	} else {
+		os_memset(sm->smd_addr, 0, ETH_ALEN);
+		sm->smd_ptk = false;
+		sm->smd_per_ap_ptk = false;
+		os_memset(sm->smd_kdk, 0, sizeof(sm->smd_kdk));
+		sm->smd_kdk_len = 0;
+	}
+}
+
+
+/**
+ * wpa_sm_smd_per_ap_ptk - Check the PTK mode of the current SMD association
+ * @sm: Pointer to WPA state machine data from wpa_sm_init()
+ * Returns: true if the current SMD-level association uses Per-AP MLD PTK
+ *	mode, false if it uses Per-SMD PTK mode or SMD is not in use
+ *
+ * The PTK mode is determined once at the initial SMD-level association
+ * (see wpa_sm_set_smd_addr()) and does not change across subsequent
+ * same-SMD-group BSS transitions (ST - SMD BSS Transition), so this can be
+ * used to determine the PTK mode in effect for an SMD BSS transition
+ * roam+auth event that does not itself report the PTK mode.
+ */
+bool wpa_sm_smd_per_ap_ptk(struct wpa_sm *sm)
+{
+	return sm && sm->smd_ptk && sm->smd_per_ap_ptk;
 }
 
 
@@ -7696,6 +7902,12 @@ void wpa_sm_set_cur_pmksa(struct wpa_sm *sm,
 }
 
 
+struct rsn_pmksa_cache_entry * wpa_sm_get_cur_pmksa(struct wpa_sm *sm)
+{
+	return sm ? sm->cur_pmksa : NULL;
+}
+
+
 void wpa_sm_set_driver_bss_selection(struct wpa_sm *sm,
 				     bool driver_bss_selection)
 {
@@ -7994,6 +8206,52 @@ int process_encrypted_assoc_resp(struct wpa_sm *sm, int valid_links,
 			wpa_hexdump(MSG_DEBUG,
 				    "ENC_ASSOC: Security Profile element in (Re)Association Response frame",
 				    assoc_sp, assoc_sp_len);
+			return -1;
+		}
+	}
+
+	/*
+	 * SMD Information element verification in the encrypted
+	 * (Re)Association Response is gated on the same dual-RSNXE-SMD-bit
+	 * condition as msg 3/4 (802.11bn D2.0, 37.16.3).
+	 */
+	if (sm->smd_implemented &&
+	    ieee802_11_rsnx_capab(sm->ap_rsnxe, WLAN_RSNX_CAPAB_SMD)) {
+		const u8 *assoc_smd = elems.smd_info;
+		size_t assoc_smd_len = elems.smd_info_len;
+
+		if (sm->ap_smd_info_ie && sm->ap_smd_info_ie_len > 3) {
+			if (!assoc_smd || assoc_smd_len == 0) {
+				wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
+					"ENC_ASSOC: SMD Information element present in Beacon/Probe Response frame but absent in (Re)Association Response frame");
+				wpa_hexdump(MSG_DEBUG,
+					    "ENC_ASSOC: SMD Information element in Beacon/Probe Response frame",
+					    sm->ap_smd_info_ie,
+					    sm->ap_smd_info_ie_len);
+				return -1;
+			}
+			if (sm->ap_smd_info_ie_len - 3 != assoc_smd_len ||
+			    os_memcmp(sm->ap_smd_info_ie + 3,
+				      assoc_smd, assoc_smd_len) != 0) {
+				wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
+					"ENC_ASSOC: SMD Information element mismatch between Beacon/Probe Response frame and (Re)Association Response frame");
+				wpa_hexdump(MSG_DEBUG,
+					    "ENC_ASSOC: SMD Information element in Beacon/Probe Response frame",
+					    sm->ap_smd_info_ie,
+					    sm->ap_smd_info_ie_len);
+				wpa_hexdump(MSG_DEBUG,
+					    "ENC_ASSOC: SMD Information element in (Re)Association Response frame",
+					    assoc_smd, assoc_smd_len);
+				return -1;
+			}
+			wpa_printf(MSG_DEBUG,
+				   "ENC_ASSOC: SMD Information element in (Re)Association Response frame matches Beacon/Probe Response frame");
+		} else if (assoc_smd && assoc_smd_len > 0) {
+			wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
+				"ENC_ASSOC: SMD Information element present in (Re)Association Response frame but absent in Beacon/Probe Response frame");
+			wpa_hexdump(MSG_DEBUG,
+				    "ENC_ASSOC: SMD Information element in (Re)Association Response frame",
+				    assoc_smd, assoc_smd_len);
 			return -1;
 		}
 	}

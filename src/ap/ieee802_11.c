@@ -3005,7 +3005,7 @@ void ieee80211_send_eap_req(struct hostapd_data *hapd, struct sta_info *sta,
 			    sta->eap_auth_data.cipher,
 			    wpabuf_head_u8(sta->eap_auth_data.dhss),
 			    wpabuf_len(sta->eap_auth_data.dhss),
-			    &sta->eap_auth_data.ptk, kdk_len)) {
+			    &sta->eap_auth_data.ptk, kdk_len, 0, NULL, 0)) {
 			wpa_printf(MSG_INFO, "Failed to derive the PTK");
 			os_free(data);
 			return;
@@ -3209,7 +3209,8 @@ static void handle_auth_802_1x(struct hostapd_data *hapd, struct sta_info *sta,
 				    sta->eap_auth_data.cipher,
 				    wpabuf_head_u8(sta->eap_auth_data.dhss),
 				    wpabuf_len(sta->eap_auth_data.dhss),
-				    &sta->eap_auth_data.ptk, kdk_len)) {
+				    &sta->eap_auth_data.ptk, kdk_len,
+				    0, NULL, 0)) {
 				wpa_printf(MSG_INFO, "Failed to derive PTK");
 				resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
 				goto fail;
@@ -3929,7 +3930,7 @@ static void pasn_fils_auth_resp(struct hostapd_data *hapd,
 			      pasn_get_ptk(sta->pasn), pasn_get_akmp(sta->pasn),
 			      pasn_get_cipher(sta->pasn), sta->pasn->kdk_len,
 			      sta->pasn->kek_len, &sta->pasn->hash_alg,
-			      pasn->auth_alg == WLAN_AUTH_EPPKE);
+			      pasn->auth_alg == WLAN_AUTH_EPPKE, 0, NULL, 0);
 	if (ret) {
 		wpa_printf(MSG_DEBUG, "PASN: FILS: Failed to derive PTK");
 		goto fail;

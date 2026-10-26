@@ -50,6 +50,7 @@
 #define DEFAULT_SCAN_RES_VALID_FOR_CONNECT 5
 #define DEFAULT_MLD_CONNECT_BAND_PREF MLD_CONNECT_BAND_PREF_AUTO
 #define DEFAULT_SECURITY_PROFILES 0
+#define DEFAULT_SMD_ENABLED 1
 
 #include "config_ssid.h"
 #include "wps/wps.h"
@@ -2012,6 +2013,19 @@ struct wpa_config {
 	 * target AP) using this parameter.
 	 */
 	bool security_profiles;
+
+	/**
+	 * smd_enabled - Enable support for SMD (Seamless Mobility Domain)
+	 *
+	 * IEEE P802.11bn/D2.0 defines SMD (Seamless Mobility Domain)
+	 * functionality using the SMD Information element and the SMD field
+	 * in the Extended RSN Capabilities field. Support for SMD is
+	 * enabled by default; it can be disabled (e.g., if the driver or
+	 * the target AP does not support SMD, or to fall back to the
+	 * ordinary non-SMD association and roaming code paths) by setting
+	 * smd_enabled=0 in wpa_supplicant configuration.
+	 */
+	bool smd_enabled;
 };
 
 

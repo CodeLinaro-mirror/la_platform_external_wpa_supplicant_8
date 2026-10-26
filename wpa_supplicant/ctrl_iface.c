@@ -2494,6 +2494,20 @@ static int wpa_supplicant_ctrl_iface_status(struct wpa_supplicant *wpa_s,
 		pos += ret;
 	}
 
+#ifdef CONFIG_SME
+	if (wpa_s->wpa_state == WPA_COMPLETED &&
+	    wpa_s->sme.smd_ie &&
+	    wpabuf_len(wpa_s->sme.smd_ie) >= 3 + ETH_ALEN) {
+		const u8 *smd_id = wpabuf_head_u8(wpa_s->sme.smd_ie) + 3;
+
+		ret = os_snprintf(pos, end - pos, "smd_id=" MACSTR "\n",
+				  MAC2STR(smd_id));
+		if (os_snprintf_error(end - pos, ret))
+			return pos - buf;
+		pos += ret;
+	}
+#endif /* CONFIG_SME */
+
 #ifdef CONFIG_HS20
 	if (wpa_s->current_bss &&
 	    (hs20 = wpa_bss_get_vendor_ie(wpa_s->current_bss,
@@ -2672,13 +2686,26 @@ static int wpa_supplicant_ctrl_iface_status(struct wpa_supplicant *wpa_s,
 					  wpa_s->current_ssid->ssid_len) : "");
 		if (wpa_s->wpa_state == WPA_COMPLETED) {
 			struct wpa_ssid *ssid = wpa_s->current_ssid;
-			char mld_addr[50];
+			char mld_addr[80];
 
 			mld_addr[0] = '\0';
 			if (wpa_s->valid_links)
 				os_snprintf(mld_addr, sizeof(mld_addr),
 					    " ap_mld_addr=" MACSTR,
 					    MAC2STR(wpa_s->ap_mld_addr));
+#ifdef CONFIG_SME
+			if (wpa_s->sme.smd_ie &&
+			    wpabuf_len(wpa_s->sme.smd_ie) >= 3 + ETH_ALEN) {
+				const u8 *smd_id =
+					wpabuf_head_u8(wpa_s->sme.smd_ie) + 3;
+				size_t used = os_strlen(mld_addr);
+
+				os_snprintf(mld_addr + used,
+					    sizeof(mld_addr) - used,
+					    " smd_id=" MACSTR,
+					    MAC2STR(smd_id));
+			}
+#endif /* CONFIG_SME */
 
 			wpa_msg_ctrl(wpa_s, MSG_INFO, WPA_EVENT_CONNECTED
 				     "- connection to " MACSTR
@@ -3301,6 +3328,12 @@ static int wpa_supplicant_ctrl_iface_scan_result(
 #endif /* CONFIG_FST */
 	if (wpa_bss_ext_capab(bss, WLAN_EXT_CAPAB_UTF_8_SSID)) {
 		ret = os_snprintf(pos, end - pos, "[UTF-8]");
+		if (os_snprintf_error(end - pos, ret))
+			return -1;
+		pos += ret;
+	}
+	if (wpa_bss_get_ie_ext(bss, WLAN_EID_EXT_SMD_INFO)) {
+		ret = os_snprintf(pos, end - pos, "[SMD]");
 		if (os_snprintf_error(end - pos, ret))
 			return -1;
 		pos += ret;
@@ -5745,6 +5778,12 @@ static int print_bss_info(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
 				return 0;
 			pos += ret;
 		}
+		if (wpa_bss_get_ie_ext(bss, WLAN_EID_EXT_SMD_INFO)) {
+			ret = os_snprintf(pos, end - pos, "[SMD]");
+			if (os_snprintf_error(end - pos, ret))
+				return 0;
+			pos += ret;
+		}
 
 		ret = os_snprintf(pos, end - pos, "\n");
 		if (os_snprintf_error(end - pos, ret))
@@ -5943,6 +5982,20 @@ static int print_bss_info(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
 		if (os_snprintf_error(end - pos, ret))
 			return 0;
 		pos += ret;
+	}
+
+	if (mask & WPA_BSS_MASK_SMD) {
+		const u8 *smd_ie = wpa_bss_get_ie_ext(bss,
+						       WLAN_EID_EXT_SMD_INFO);
+
+		if (smd_ie && smd_ie[1] >= 1 + ETH_ALEN) {
+			ret = os_snprintf(pos, end - pos,
+					  "smd_id=" MACSTR "\n",
+					  MAC2STR(smd_ie + 3));
+			if (os_snprintf_error(end - pos, ret))
+				return 0;
+			pos += ret;
+		}
 	}
 
 	if (mask & WPA_BSS_MASK_RNR) {

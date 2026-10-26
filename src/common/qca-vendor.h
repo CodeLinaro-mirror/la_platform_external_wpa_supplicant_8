@@ -1564,6 +1564,12 @@ enum qca_radiotap_vendor_ids {
  *
  *	The attributes used with this subcommand are defined in
  *	enum qca_wlan_vendor_attr_roam_status.
+ *
+ * @QCA_NL80211_VENDOR_SUBCMD_SET_SMD_INFO: This vendor command is used by
+ *	wpa_supplicant to send SMD (Seamless Mobility Domain, IEEE
+ *	P802.11bn/D2.0) specific information to the driver during the
+ *	SMD-level authentication or association. The attributes used with
+ *	this command are defined in enum qca_wlan_vendor_attr_set_smd_info.
  */
 enum qca_nl80211_vendor_subcmds {
 	QCA_NL80211_VENDOR_SUBCMD_UNSPEC = 0,
@@ -1824,6 +1830,7 @@ enum qca_nl80211_vendor_subcmds {
 	QCA_NL80211_VENDOR_SUBCMD_GVP_OPERATION = 274,
 	QCA_NL80211_VENDOR_SUBCMD_N79_COEX = 275,
 	QCA_NL80211_VENDOR_SUBCMD_ROAM_STATUS = 283,
+	QCA_NL80211_VENDOR_SUBCMD_SET_SMD_INFO = 285,
 };
 
 /* Compatibility defines for previously used subcmd names.
@@ -2681,6 +2688,24 @@ enum qca_wlan_vendor_acs_hw_mode {
  *	%QCA_CONNECT_EXT_FEATURE_OKC_PMKID_IN_ASSOC to indicate mutual support
  *	between driver and supplicant.
  *
+ * @QCA_WLAN_VENDOR_FEATURE_SMD_CLIENT: Flag indicates that the device
+ *	supports SMD client behavior. When advertised via
+ *	QCA_NL80211_VENDOR_SUBCMD_GET_FEATURES, this flag makes SMD level
+ *	association and roaming handling available to user space; it does not
+ *	by itself enable SMD handling for any specific AP. Whether SMD handling
+ *	applies to a given AP additionally depends on that AP's RSNX capability
+ *	bit 37 matching the STA's own asserted RSNXE bit 37, as read from the
+ *	AP's Security Profile element (or its standalone RSNXE when no Security
+ *	Profile element is present).
+ *
+ *	This flag gates SMD-level roaming capabilities such as PMKSA reuse and
+ *	PTK derivation across SMD member APs.
+ *
+ * @QCA_WLAN_VENDOR_FEATURE_SECURITY_PROFILE_STA: Flag indicates that the device
+ *	supports Security Profile element handling in STA mode. Supplicant should
+ *	enable Security Profile element use only when the driver indicates this
+ *	feature flag.
+ *
  * @NUM_QCA_WLAN_VENDOR_FEATURES: Number of assigned feature bits
  */
 enum qca_wlan_vendor_features {
@@ -2723,6 +2748,8 @@ enum qca_wlan_vendor_features {
 	QCA_WLAN_VENDOR_FEATURE_SUPPORT_P2P_GC_KEEP_AWAKE_DURING_ONE_SHOT_NOA = 36,
 	QCA_WLAN_VENDOR_FEATURE_SUPPORT_PMKSA_CACHING_PRIVACY = 37,
 	QCA_WLAN_VENDOR_FEATURE_OKC_PMKID_IN_ASSOC = 38,
+	QCA_WLAN_VENDOR_FEATURE_SMD_CLIENT = 41,
+	QCA_WLAN_VENDOR_FEATURE_SECURITY_PROFILE_STA = 40,
 	NUM_QCA_WLAN_VENDOR_FEATURES /* keep last */
 };
 
@@ -20495,6 +20522,26 @@ enum qca_wlan_vendor_attr_audio_transport_switch {
  * driver/firmware shall use %QCA_NL80211_VENDOR_SUBCMD_ROAM_STATUS only if this
  * flag is set.
  *
+ * @QCA_CONNECT_EXT_FEATURE_SMD_CLIENT: Flag attribute. This indicates the
+ * capability of wpa_supplicant to handle SMD (Seamless Mobility Domain,
+ * IEEE P802.11bn/D2.0) level operation for the entire connection lifecycle:
+ * SMD-level external authentication (via
+ * %QCA_NL80211_VENDOR_SUBCMD_EXTERNAL_AUTH), SMD-level (re)association (via
+ * the %NL80211_CMD_CONNECT and %QCA_NL80211_VENDOR_SUBCMD_KEY_MGMT_ROAM_AUTH
+ * event paths), and SMD BSS transition (via
+ * %QCA_NL80211_VENDOR_SUBCMD_KEY_MGMT_ROAM_AUTH). The driver/firmware must
+ * not attempt SMD-level authentication, association, or roaming handling if
+ * wpa_supplicant did not supply this attribute, even if the target AP is
+ * known (from scan results) to be SMD capable. See "DOC: SMD (Seamless
+ * Mobility Domain) association and roaming" for the overall SMD design.
+ *
+ * @QCA_CONNECT_EXT_FEATURE_SECURITY_PROFILE: Flag attribute. This indicates
+ * supplicant support for Security Profile element handling. The driver shall
+ * enable Security Profile element handling in the (re)association attempts
+ * only if this flag is indicated. This functionality is available only when
+ * the driver indicates support for
+ * @QCA_WLAN_VENDOR_FEATURE_SECURITY_PROFILE_STA.
+ *
  * @NUM_QCA_WLAN_VENDOR_FEATURES: Number of assigned feature bits.
  */
 enum qca_wlan_connect_ext_features {
@@ -20503,6 +20550,8 @@ enum qca_wlan_connect_ext_features {
 	QCA_CONNECT_EXT_FEATURE_EXT_AUTH_8021X = 2,
 	QCA_CONNECT_EXT_FEATURE_OKC_PMKID_IN_ASSOC = 3,
 	QCA_CONNECT_EXT_FEATURE_ROAM_STATUS = 4,
+	QCA_CONNECT_EXT_FEATURE_SMD_CLIENT = 6,
+	QCA_CONNECT_EXT_FEATURE_SECURITY_PROFILE = 5,
 	NUM_QCA_CONNECT_EXT_FEATURES /* keep last */
 };
 
@@ -24098,6 +24147,15 @@ enum qca_wlan_vendor_external_auth_action {
  *	supplicant to the driver. With the KCK provided, the driver can
  *	calculate the MIC and append it to the (Re)Association Request frame as
  *	mandated by IEEE P802.11bi/D4.0, 12.16.6.2/12.16.6.3.
+ *
+ * @QCA_WLAN_VENDOR_ATTR_EXTERNAL_AUTH_AP_SMD_ID: Optional attribute for the
+ *	authentication request event interface. This specifies the SMD
+ *	(Seamless Mobility Domain, IEEE P802.11bn/D2.0) ID of the AP. Supplicant
+ *	shouldn't initiate SMD-level authentication even if the AP is part of
+ *	an SMD when this attribute is not indicated by the driver. Driver
+ *	indicates this to enable SMD-level authentication during the
+ *	authentication offload to supplicant. Driver must not fill this if
+ *	supplicant didn't indicate %QCA_CONNECT_EXT_FEATURE_SMD_CLIENT.
  */
 enum qca_wlan_vendor_attr_external_auth {
 	QCA_WLAN_VENDOR_ATTR_EXTERNAL_AUTH_INVALID = 0,
@@ -24115,6 +24173,7 @@ enum qca_wlan_vendor_attr_external_auth {
 	QCA_WLAN_VENDOR_ATTR_EXTERNAL_AUTH_RSN_CAPAB = 12,
 	QCA_WLAN_VENDOR_ATTR_EXTERNAL_AUTH_RSNXE_DATA = 13,
 	QCA_WLAN_VENDOR_ATTR_EXTERNAL_AUTH_PTK_KCK = 14,
+	QCA_WLAN_VENDOR_ATTR_EXTERNAL_AUTH_AP_SMD_ID = 15,
 
 	/* keep last */
 	QCA_WLAN_VENDOR_ATTR_EXTERNAL_AUTH_AFTER_LAST,
@@ -24225,6 +24284,16 @@ enum qca_wlan_vendor_attr_roam_status {
 	QCA_WLAN_VENDOR_ATTR_ROAM_STATUS_AFTER_LAST,
 	QCA_WLAN_VENDOR_ATTR_ROAM_STATUS_MAX =
 	QCA_WLAN_VENDOR_ATTR_ROAM_STATUS_AFTER_LAST - 1,
+};
+
+enum qca_wlan_vendor_attr_set_smd_info {
+	QCA_WLAN_VENDOR_ATTR_SET_SMD_INFO_INVALID = 0,
+	QCA_WLAN_VENDOR_ATTR_SET_SMD_INFO_KDK = 1,
+
+	/* keep last */
+	QCA_WLAN_VENDOR_ATTR_SET_SMD_INFO_AFTER_LAST,
+	QCA_WLAN_VENDOR_ATTR_SET_SMD_INFO_MAX =
+	QCA_WLAN_VENDOR_ATTR_SET_SMD_INFO_AFTER_LAST - 1,
 };
 
 #endif /* QCA_VENDOR_H */

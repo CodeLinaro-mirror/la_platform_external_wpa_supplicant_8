@@ -106,6 +106,7 @@ struct wpa_sm_ctx {
 					 struct rsn_pmksa_cache_entry *entry);
 	void (*ssid_verified)(void *ctx);
 	void (*sae_pw_id_change)(void *ctx, struct wpabuf_array *wa);
+	int (*set_smd_info)(void *ctx, const u8 *smd_kdk, size_t smd_kdk_len);
 };
 
 
@@ -149,6 +150,7 @@ enum wpa_sm_conf_params {
 	WPA_PARAM_ASSOC_ENC,
 	WPA_PARAM_PMKSA_CACHING_PRIVACY,
 	WPA_PARAM_SECURITY_PROFILE_ACTIVE,
+	WPA_PARAM_SMD_IMPLEMENTED,
 };
 
 enum wpa_rsn_override {
@@ -231,6 +233,7 @@ int wpa_sm_set_ap_rsne_override_2(struct wpa_sm *sm, const u8 *ie, size_t len);
 int wpa_sm_set_ap_rsnxe_override(struct wpa_sm *sm, const u8 *ie, size_t len);
 int wpa_sm_set_ap_security_profile(struct wpa_sm *sm, const u8 *elem,
 				   size_t len);
+int wpa_sm_set_ap_smd_info_ie(struct wpa_sm *sm, const u8 *ie, size_t len);
 int wpa_sm_get_mib(struct wpa_sm *sm, char *buf, size_t buflen);
 
 int wpa_sm_set_param(struct wpa_sm *sm, enum wpa_sm_conf_params param,
@@ -744,7 +747,11 @@ struct rsn_pmksa_cache * wpa_sm_get_pmksa_cache(struct wpa_sm *sm);
 
 void wpa_sm_set_cur_pmksa(struct wpa_sm *sm,
 			  struct rsn_pmksa_cache_entry *entry);
+struct rsn_pmksa_cache_entry * wpa_sm_get_cur_pmksa(struct wpa_sm *sm);
 const u8 * wpa_sm_get_auth_addr(struct wpa_sm *sm);
+void wpa_sm_set_smd_addr(struct wpa_sm *sm, const u8 *smd_addr,
+			 bool per_ap_ptk);
+bool wpa_sm_smd_per_ap_ptk(struct wpa_sm *sm);
 struct wpabuf * wpa_sm_known_sta_identification(struct wpa_sm *sm, const u8 *aa,
 						u64 timestamp);
 int wpa_sm_install_mlo_group_keys(struct wpa_sm *sm, const u8 *key_data,

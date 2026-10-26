@@ -575,30 +575,38 @@ int wpa_eapol_key_mic(const u8 *key, size_t key_len, int akmp,
  * @z: Additional context data
  * @z_len: Length of additional context data
  * @kdk_len: The length in octets that should be derived for KDK
+ * @smd_kdk_len: The length in octets that should be derived for SMD KDK
+ * @smd_id: SMD Identifier, included in the KDF input when the STA is
+ *     (re)associating to an SMD-ME; NULL otherwise
+ * @smd_id_len: Length of smd_id in octets (ETH_ALEN when present, else 0)
  * Returns: 0 on success, -1 on failure
  *
  * IEEE Std 802.11i-2004 - 8.5.1.2 Pairwise key hierarchy
  * PTK = PRF-X(PMK, "Pairwise key expansion",
  *             Min(AA, SA) || Max(AA, SA) ||
  *             Min(ANonce, SNonce) || Max(ANonce, SNonce)
- *             [ || Z.x ])
+ *	       [ || Z.x ] [ || SMD_Identifier])
  *
  * The optional Z.x component is used only with DPP and that part is not defined
  * in IEEE 802.11. The additional context data is also used to carry the DHss
  * (Diffie-Hellman shared secret) when IEEE 802.1X authentication in
- * Authentication frames is  used.
+ * Authentication frames is  used. Per 802.11bn D2.0, 12.7.1.3, SMD_Identifier
+ * is appended after Z.x/DHss when the non-AP STA is (re)associating to an
+ * SMD-ME.
  */
 int wpa_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const char *label,
 		   const u8 *addr1, const u8 *addr2,
 		   const u8 *nonce1, const u8 *nonce2,
 		   struct wpa_ptk *ptk, int akmp, int cipher,
-		   const u8 *z, size_t z_len, size_t kdk_len, u16 pasn_group)
+		   const u8 *z, size_t z_len, size_t kdk_len,
+		   size_t smd_kdk_len, const u8 *smd_id, size_t smd_id_len,
+		   u16 pasn_group)
 {
 #define MAX_Z_LEN 66 /* with NIST P-521 */
-	u8 data[2 * ETH_ALEN + 2 * WPA_NONCE_LEN + MAX_Z_LEN];
+	u8 data[2 * ETH_ALEN + 2 * WPA_NONCE_LEN + MAX_Z_LEN + ETH_ALEN];
 	size_t data_len = 2 * ETH_ALEN + 2 * WPA_NONCE_LEN;
 	u8 tmp[WPA_KCK_MAX_LEN + WPA_KEK_MAX_LEN + WPA_TK_MAX_LEN +
-		WPA_KDK_MAX_LEN];
+		WPA_KDK_MAX_LEN + PMK_LEN_MAX];
 	size_t ptk_len;
 #ifdef CONFIG_OWE
 	int owe_ptk_workaround = 0;
@@ -615,6 +623,9 @@ int wpa_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const char *label,
 	}
 
 	if (z_len > MAX_Z_LEN)
+		return -1;
+
+	if (smd_id_len > ETH_ALEN)
 		return -1;
 
 	if (os_memcmp(addr1, addr2, ETH_ALEN) < 0) {
@@ -640,6 +651,11 @@ int wpa_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const char *label,
 		data_len += z_len;
 	}
 
+	if (smd_id && smd_id_len) {
+		os_memcpy(data + data_len, smd_id, smd_id_len);
+		data_len += smd_id_len;
+	}
+
 	if (kdk_len > WPA_KDK_MAX_LEN) {
 		wpa_printf(MSG_ERROR,
 			   "WPA: KDK len=%zu exceeds max supported len",
@@ -647,17 +663,26 @@ int wpa_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const char *label,
 		return -1;
 	}
 
+	if (smd_kdk_len > PMK_LEN_MAX) {
+		wpa_printf(MSG_ERROR,
+			   "WPA: SMD KDK len=%zu exceeds max supported len",
+			   smd_kdk_len);
+		return -1;
+	}
+
 	ptk->kck_len = wpa_kck_len(akmp, pmk_len);
 	ptk->kek_len = wpa_kek_len(akmp, pmk_len, pasn_group);
 	ptk->tk_len = wpa_cipher_key_len(cipher);
 	ptk->kdk_len = kdk_len;
+	ptk->smd_kdk_len = smd_kdk_len;
 	if (ptk->tk_len == 0) {
 		wpa_printf(MSG_ERROR,
 			   "WPA: Unsupported cipher (0x%x) used in PTK derivation",
 			   cipher);
 		return -1;
 	}
-	ptk_len = ptk->kck_len + ptk->kek_len + ptk->tk_len + ptk->kdk_len;
+	ptk_len = ptk->kck_len + ptk->kek_len + ptk->tk_len + ptk->kdk_len +
+		ptk->smd_kdk_len;
 
 	if (wpa_key_mgmt_sha384(akmp)) {
 #ifdef CONFIG_SHA384
@@ -792,6 +817,13 @@ int wpa_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const char *label,
 		os_memcpy(ptk->kdk, tmp + ptk->kck_len + ptk->kek_len +
 			  ptk->tk_len, ptk->kdk_len);
 		wpa_hexdump_key(MSG_DEBUG, "WPA: KDK", ptk->kdk, ptk->kdk_len);
+	}
+
+	if (smd_kdk_len) {
+		os_memcpy(ptk->smd_kdk, tmp + ptk->kck_len + ptk->kek_len +
+			  ptk->tk_len + ptk->kdk_len, ptk->smd_kdk_len);
+		wpa_hexdump_key(MSG_DEBUG, "WPA: SMD KDK", ptk->smd_kdk,
+				ptk->smd_kdk_len);
 	}
 
 	ptk->kek2_len = 0;
@@ -1714,6 +1746,11 @@ static enum rsn_hash_alg pasn_select_hash_alg(int akmp, int cipher,
  * @kek_len: The length in octets that should be derived for KEK. Can be zero.
  * @alg: Output variable for indicating the selected hash algorithm
  * @is_eppke: EPPKE authentication
+ * @smd_kdk_len: The length in octets that should be derived for SMD_KDK
+ * @smd_id: SMD Identifier, included in the KDF input for EPPKE
+ *	authentication when the non-AP MLD is (re)associating to an SMD-ME;
+ *	NULL otherwise
+ * @smd_id_len: Length of smd_id in octets (ETH_ALEN when present, else 0)
  * Returns: 0 on success, -1 on failure
  */
 int pasn_pmk_to_ptk(const u8 *pmk, size_t pmk_len,
@@ -1721,10 +1758,11 @@ int pasn_pmk_to_ptk(const u8 *pmk, size_t pmk_len,
 		    const u8 *dhss, size_t dhss_len,
 		    struct wpa_ptk *ptk, int akmp, int cipher,
 		    size_t kdk_len, size_t kek_len, enum rsn_hash_alg *alg,
-		    bool is_eppke)
+		    bool is_eppke, size_t smd_kdk_len,
+		    const u8 *smd_id, size_t smd_id_len)
 {
 	u8 tmp[WPA_KCK_MAX_LEN + WPA_KEK_MAX_LEN + WPA_TK_MAX_LEN +
-	       WPA_KDK_MAX_LEN];
+	       WPA_KDK_MAX_LEN + PMK_LEN_MAX];
 	const u8 *pos;
 	u8 *data;
 	size_t data_len, ptk_len;
@@ -1742,20 +1780,31 @@ int pasn_pmk_to_ptk(const u8 *pmk, size_t pmk_len,
 		return -1;
 	}
 
+	if (smd_id_len > ETH_ALEN) {
+		wpa_printf(MSG_ERROR, "PASN: Invalid SMD Identifier length");
+		return -1;
+	}
+
 	/*
 	 * Use "EPPKE PTK Derivation" instead of “PASN PTK Derivation” for
-	 * EPPKE Authentication per IEEE P802.11bi/D4.0, 12.16.9.3.4 (PTKSA
+	 * EPPKE Authentication per IEEE 802.11bn D2.0, 12.16.9.3.4 (PTKSA
 	 * derivation and MIC computation with EPPKE authentication). For EPPKE
 	 * MLO, the non-AP MLD MAC address is used instead of the SPA and the
 	 * AP MLD MAC address instead of the BSSID.
 	 *
-	 * PASN-PTK = KDF(PMK, “PASN PTK Derivation”, SPA || BSSID || DHss)
+	 * PASN-PTK [|| SMD_KDK] = KDF(PMK, “PASN/EPPKE PTK Derivation”,
+	 *                             SPA || BSSID || DHss [|| SMD_Identifier])
+	 *
+	 * SMD_Identifier is included, for EPPKE authentication only, when the
+	 * non-AP MLD is (re)associating to an SMD-ME (802.11bn D2.0,
+	 * 12.16.9.3.4).
 	 *
 	 * KCK = L(PASN-PTK, 0, 256)
 	 * TK = L(PASN-PTK, 256, TK_bits)
 	 * KDK = L(PASN-PTK, 256 + TK_bits, kdk_len * 8)
 	 */
-	data_len = 2 * ETH_ALEN + dhss_len;
+	data_len = 2 * ETH_ALEN + dhss_len +
+		(smd_id && smd_id_len ? smd_id_len : 0);
 	data = os_zalloc(data_len);
 	if (!data)
 		return -1;
@@ -1763,6 +1812,8 @@ int pasn_pmk_to_ptk(const u8 *pmk, size_t pmk_len,
 	os_memcpy(data, spa, ETH_ALEN);
 	os_memcpy(data + ETH_ALEN, bssid, ETH_ALEN);
 	os_memcpy(data + 2 * ETH_ALEN, dhss, dhss_len);
+	if (smd_id && smd_id_len)
+		os_memcpy(data + 2 * ETH_ALEN + dhss_len, smd_id, smd_id_len);
 
 	ptk->kck_len = WPA_PASN_KCK_LEN;
 	ptk->tk_len = wpa_cipher_key_len(cipher);
@@ -1770,6 +1821,13 @@ int pasn_pmk_to_ptk(const u8 *pmk, size_t pmk_len,
 	ptk->kek_len = kek_len;
 	ptk->kek2_len = 0;
 	ptk->kck2_len = 0;
+	if (smd_kdk_len > PMK_LEN_MAX) {
+		wpa_printf(MSG_ERROR,
+			   "PASN: SMD KDK len=%zu exceeds max supported len",
+			   smd_kdk_len);
+		goto err;
+	}
+	ptk->smd_kdk_len = smd_kdk_len;
 
 	if (ptk->tk_len == 0) {
 		wpa_printf(MSG_ERROR,
@@ -1778,7 +1836,8 @@ int pasn_pmk_to_ptk(const u8 *pmk, size_t pmk_len,
 		goto err;
 	}
 
-	ptk_len = ptk->kck_len + ptk->tk_len + ptk->kdk_len + ptk->kek_len;
+	ptk_len = ptk->kck_len + ptk->tk_len + ptk->kdk_len + ptk->kek_len +
+		  ptk->smd_kdk_len;
 	if (ptk_len > sizeof(tmp))
 		goto err;
 
@@ -1843,6 +1902,13 @@ int pasn_pmk_to_ptk(const u8 *pmk, size_t pmk_len,
 		os_memcpy(ptk->kdk, pos, ptk->kdk_len);
 		wpa_hexdump_key(MSG_DEBUG, "PASN: KDK:",
 				ptk->kdk, ptk->kdk_len);
+		pos += ptk->kdk_len;
+	}
+
+	if (smd_kdk_len) {
+		os_memcpy(ptk->smd_kdk, pos, ptk->smd_kdk_len);
+		wpa_hexdump_key(MSG_DEBUG, "PASN: SMD-KDK:",
+				ptk->smd_kdk, ptk->smd_kdk_len);
 	}
 
 	ptk->ptk_len = ptk_len;
@@ -1935,12 +2001,13 @@ int wpa_auth_802_1x_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const u8 *spa,
 			       const u8 *aa, const u8 *snonce, const u8 *anonce,
 			       int akmp, int cipher, const u8 *dhss,
 			       size_t dhss_len, struct wpa_ptk *ptk,
-			       size_t kdk_len)
+			       size_t kdk_len, size_t smd_kdk_len,
+			       const u8 *smd_id, size_t smd_id_len)
 {
 	return wpa_pmk_to_ptk(pmk, pmk_len, "Pairwise key expansion",
 			      spa, aa, snonce, anonce, ptk, akmp,
-			      cipher, dhss, dhss_len, kdk_len,
-			      PASN_GROUP_NOT_SPECIFIED);
+			      cipher, dhss, dhss_len, kdk_len, smd_kdk_len,
+			      smd_id, smd_id_len, PASN_GROUP_NOT_SPECIFIED);
 }
 
 
@@ -4278,6 +4345,14 @@ int wpa_parse_kde_ies(const u8 *buf, size_t len, struct wpa_eapol_ie_parse *ie)
 				    "WPA: Security Profile element in EAPOL-Key",
 				    ie->security_profile,
 				    ie->security_profile_len);
+		} else if (*pos == WLAN_EID_EXTENSION &&
+			   pos[1] >= 1 &&
+			   pos[2] == WLAN_EID_EXT_SMD_INFO) {
+			ie->smd_info = pos;
+			ie->smd_info_len = dlen;
+			wpa_hexdump(MSG_DEBUG,
+				    "WPA: SMD Information element in EAPOL-Key",
+				    ie->smd_info, ie->smd_info_len);
 		} else if (*pos == WLAN_EID_QOS && pos[1] >= 1) {
 			ie->qosinfo = pos[2];
 		} else if (*pos == WLAN_EID_SUPPORTED_CHANNELS) {

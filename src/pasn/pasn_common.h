@@ -51,6 +51,9 @@ struct pasn_data {
 	struct rsn_pmksa_cache *pmksa;
 	bool derive_kdk;
 	size_t kdk_len;
+	bool smd_per_ap_ptk; /* SMD per-AP PTK mode: derive SMD-KDK */
+	size_t smd_kdk_len;  /* Length of SMD-KDK to derive (set when PMK is
+			     * known) */
 	void *cb_ctx;
 	unsigned int auth_alg;
 	u8 mld_addr[ETH_ALEN];
@@ -90,6 +93,15 @@ struct pasn_data {
 
 	/* Security Profile element to include in PASN Auth frame 1 only. */
 	struct wpabuf *security_profile;
+
+	/*
+	 * SMD Information element from the AP's Beacon/Probe Response.
+	 * Not sent over the air in PASN/EPPKE Authentication frames.
+	 * Used locally as the source of the SMD Identifier for PTK
+	 * derivation (see pasn_pmk_to_ptk() callers). Stored as a wpabuf
+	 * so it is independently managed from extra_ies.
+	 */
+	struct wpabuf *smd_ie;
 
 	/* External modules do not access below variables */
 	bool derive_kek;
@@ -351,6 +363,8 @@ int pasn_set_extra_ies(struct pasn_data *pasn, const u8 *extra_ies,
 		       size_t extra_ies_len);
 int pasn_set_security_profile(struct pasn_data *pasn, const u8 *sp,
 			      size_t sp_len);
+int pasn_set_smd_ie(struct pasn_data *pasn, const u8 *smd_ie,
+		    size_t smd_ie_len);
 void pasn_set_mfp(struct pasn_data *pasn, enum mfp_options mfp);
 
 struct rsn_pmksa_cache * pasn_responder_pmksa_cache_init(void);

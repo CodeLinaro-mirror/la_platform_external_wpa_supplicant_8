@@ -634,6 +634,18 @@ static struct wpa_bss * wpa_bss_add(struct wpa_supplicant *wpa_s,
 				  MAC2STR(bss->mld_addr));
 	}
 
+	{
+		const u8 *smd_ie = wpa_bss_get_ie_ext(bss,
+						      WLAN_EID_EXT_SMD_INFO);
+
+		if (smd_ie && smd_ie[1] >= 1 + ETH_ALEN &&
+		    !os_snprintf_error(end - pos, ret)) {
+			pos += ret;
+			ret = os_snprintf(pos, end - pos, " SMD ID " MACSTR,
+					  MAC2STR(smd_ie + 3));
+		}
+	}
+
 	wpa_dbg(wpa_s, MSG_DEBUG, "BSS: Add new id %u BSSID " MACSTR
 		" SSID '%s' freq %d%s",
 		bss->id, MAC2STR(bss->bssid), wpa_ssid_txt(ssid, ssid_len),

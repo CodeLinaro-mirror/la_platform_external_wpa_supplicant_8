@@ -550,6 +550,12 @@
 #define WLAN_EID_EXT_UHR_CAPABILITIES 152
 #define WLAN_EID_EXT_MAPC 153
 #define WLAN_EID_EXT_SMD_INFO 154
+/* SMD Capabilities field bits (SMD Information element, Figure 9-aa37) */
+#define WLAN_SMD_CAPA_DL_DATA_FORWARDING	BIT(0)
+/* Bits 1-3: Max Number Of Prepared Target AP MLDs */
+#define WLAN_SMD_CAPA_SMD_TYPE			BIT(4)
+/* PTK Mode: 0 = Per-SMD PTK, 1 = Per-AP MLD PTK */
+#define WLAN_SMD_CAPA_PTK_MODE			BIT(5)
 #define WLAN_EID_EXT_SMD_BSS_TR_PARAMS 155
 #define WLAN_EID_EXT_EXT_CHAN_USAGE 156
 #define WLAN_EID_EXT_UHR_MODE_CHANGE 157
@@ -658,6 +664,7 @@
 #define WLAN_RSNX_CAPAB_PMKSA_CACHING_PRIVACY 29
 #define WLAN_RSNX_CAPAB_SAE_PW_ID_CHANGE 34
 #define WLAN_RSNX_CAPAB_UNAUTH_EPPKE 36
+#define WLAN_RSNX_CAPAB_SMD 37
 
 /* Security Profile element fields (IEEE P802.11bn/D2.0, 9.4.2.369) */
 /* Reduced RSN Capabilities field bits (Figure 9-aa75) */

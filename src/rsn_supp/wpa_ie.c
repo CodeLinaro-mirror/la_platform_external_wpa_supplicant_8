@@ -670,6 +670,8 @@ u64 wpa_sm_get_rsnxe_capab(struct wpa_sm *sm)
 		capab |= BIT(WLAN_RSNX_CAPAB_SPP_A_MSDU);
 	if (sm->sae_pw_id_change)
 		capab |= BIT_ULL(WLAN_RSNX_CAPAB_SAE_PW_ID_CHANGE);
+	if (sm->smd_implemented)
+		capab |= BIT_ULL(WLAN_RSNX_CAPAB_SMD);
 #ifdef CONFIG_ENC_ASSOC
 	if (sm->assoc_encryption)
 		capab |= BIT(WLAN_RSNX_CAPAB_ASSOC_FRAME_ENCRYPTION) |

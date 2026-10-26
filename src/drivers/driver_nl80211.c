@@ -8043,6 +8043,19 @@ static int nl80211_connect_ext(struct i802_bss *bss,
 	wpa_printf(MSG_DEBUG, "- Roam status synchronization support");
 	connect_ext_feature_set(features, QCA_CONNECT_EXT_FEATURE_ROAM_STATUS);
 
+	if ((drv->capa.flags2 & WPA_DRIVER_FLAGS2_SMD_STA) &&
+	    params->smd_sta_active) {
+		wpa_printf(MSG_DEBUG, "- SMD STA supported");
+		connect_ext_feature_set(features,
+					QCA_CONNECT_EXT_FEATURE_SMD_CLIENT);
+	}
+
+	if (params->security_profile_active) {
+		wpa_printf(MSG_DEBUG, "- Security Profile element support");
+		connect_ext_feature_set(features,
+					QCA_CONNECT_EXT_FEATURE_SECURITY_PROFILE);
+	}
+
 	if (nla_put(msg, QCA_WLAN_VENDOR_ATTR_CONNECT_EXT_FEATURES,
 		    sizeof(features), features))
 		goto fail;
@@ -11030,6 +11043,9 @@ static int nl80211_set_param(void *priv, const char *param)
 
 	if (os_strstr(param, "rsn_override_in_driver=1"))
 		drv->capa.flags2 |= WPA_DRIVER_FLAGS2_RSN_OVERRIDE_STA;
+
+	if (os_strstr(param, "smd_sta=1"))
+		drv->capa.flags2 |= WPA_DRIVER_FLAGS2_SMD_STA;
 
 	pos = os_strstr(param, "extra_bss_membership_selectors=");
 	if (pos) {
@@ -15512,6 +15528,51 @@ fail:
 }
 
 
+#ifdef CONFIG_DRIVER_NL80211_QCA
+static int nl80211_set_smd_info(void *priv, const u8 *smd_kdk,
+				size_t smd_kdk_len)
+{
+	struct i802_bss *bss = priv;
+	struct wpa_driver_nl80211_data *drv = bss->drv;
+	struct nl_msg *msg;
+	struct nlattr *attr;
+	int ret;
+
+	if (!smd_kdk || !smd_kdk_len)
+		return -1;
+
+	wpa_printf(MSG_DEBUG, "nl80211: SMD: Set SMD info (KDK len=%zu)",
+		   smd_kdk_len);
+
+	msg = nl80211_bss_msg(bss, 0, NL80211_CMD_VENDOR);
+	if (!msg ||
+	    nla_put_u32(msg, NL80211_ATTR_VENDOR_ID, OUI_QCA) ||
+	    nla_put_u32(msg, NL80211_ATTR_VENDOR_SUBCMD,
+			QCA_NL80211_VENDOR_SUBCMD_SET_SMD_INFO)) {
+		nlmsg_free(msg);
+		return -1;
+	}
+
+	attr = nla_nest_start(msg, NL80211_ATTR_VENDOR_DATA);
+	if (!attr ||
+	    nla_put(msg, QCA_WLAN_VENDOR_ATTR_SET_SMD_INFO_KDK,
+		    smd_kdk_len, smd_kdk)) {
+		nlmsg_free(msg);
+		return -1;
+	}
+	nla_nest_end(msg, attr);
+
+	ret = send_and_recv_cmd(drv, msg);
+	if (ret)
+		wpa_printf(MSG_DEBUG,
+			   "nl80211: SMD: Failed to set SMD info: ret=%d (%s)",
+			   ret, strerror(-ret));
+
+	return ret;
+}
+#endif /* CONFIG_DRIVER_NL80211_QCA */
+
+
 static int nl80211_set_4addr_mode(void *priv, const char *bridge_ifname,
 				  int val)
 {
@@ -17085,6 +17146,9 @@ const struct wpa_driver_ops wpa_driver_nl80211_ops = {
 	.get_mld_capab = nl80211_get_mld_capab,
 	.update_connect_params = nl80211_update_connection_params,
 	.send_external_auth_status = nl80211_send_external_auth_status,
+#ifdef CONFIG_DRIVER_NL80211_QCA
+	.set_smd_info = nl80211_set_smd_info,
+#endif /* CONFIG_DRIVER_NL80211_QCA */
 	.set_4addr_mode = nl80211_set_4addr_mode,
 #ifdef CONFIG_DPP
 	.dpp_listen = nl80211_dpp_listen,

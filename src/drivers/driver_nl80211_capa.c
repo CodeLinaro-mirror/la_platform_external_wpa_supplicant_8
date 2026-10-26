@@ -1957,6 +1957,18 @@ static void qca_nl80211_get_features(struct wpa_driver_nl80211_data *drv)
 	if (check_feature(QCA_WLAN_VENDOR_FEATURE_NAN_USD_OFFLOAD, &info))
 		drv->capa.flags2 |= WPA_DRIVER_FLAGS2_NAN_USD_OFFLOAD;
 
+	if (check_feature(QCA_WLAN_VENDOR_FEATURE_SMD_CLIENT, &info)) {
+		wpa_printf(MSG_DEBUG, "The driver supports SMD Client");
+		drv->capa.flags2 |= WPA_DRIVER_FLAGS2_SMD_STA;
+	}
+
+
+	if (check_feature(QCA_WLAN_VENDOR_FEATURE_SECURITY_PROFILE_STA, &info)) {
+		wpa_printf(MSG_DEBUG,
+			   "The driver supports Security Profile element in STA mode");
+		drv->capa.flags2 |= WPA_DRIVER_FLAGS2_SECURITY_PROFILE;
+	}
+
 	if (check_feature(QCA_WLAN_VENDOR_FEATURE_P2P_V2, &info))
 		drv->capa.flags2 |= WPA_DRIVER_FLAGS2_P2P_FEATURE_V2;
 
