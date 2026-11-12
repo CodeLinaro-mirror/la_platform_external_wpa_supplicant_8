@@ -100,6 +100,7 @@ inline std::stringstream& serializePmkCacheEntry(
 	ss.write((char *) pmksa_entry->spa, ETH_ALEN);
 	// Omit wpa_ssid field because the network is created on connecting to a access point.
 	ss.write((char *) &pmksa_entry->akmp, sizeof(pmksa_entry->akmp));
+	ss.write((char *) &pmksa_entry->auth_alg, sizeof(pmksa_entry->auth_alg));
 	ss.write((char *) &pmksa_entry->reauth_time, sizeof(pmksa_entry->reauth_time));
 	ss.write((char *) &pmksa_entry->expiration, sizeof(pmksa_entry->expiration));
 	ss.write((char *) &pmksa_entry->opportunistic, sizeof(pmksa_entry->opportunistic));
@@ -121,6 +122,7 @@ inline std::int8_t deserializePmkCacheEntry(
 	if ((pmksa_entry->pmk_len > PMK_LEN_MAX) ||
 	    (ss.str().size() < (sizeof(pmksa_entry->pmk_len) + pmksa_entry->pmk_len +
 	    PMKID_LEN + ETH_ALEN + ETH_ALEN + sizeof(pmksa_entry->akmp) +
+	    sizeof(pmksa_entry->auth_alg) +
 	    sizeof(pmksa_entry->reauth_time) + sizeof(pmksa_entry->expiration) +
 	    sizeof(pmksa_entry->opportunistic) + 1 /* fils_cache_id_set */)))
 		return -1;
@@ -131,6 +133,7 @@ inline std::int8_t deserializePmkCacheEntry(
 	ss.read((char *) pmksa_entry->spa, ETH_ALEN);
 	// Omit wpa_ssid field because the network is created on connecting to a access point.
 	ss.read((char *) &pmksa_entry->akmp, sizeof(pmksa_entry->akmp));
+	ss.read((char *) &pmksa_entry->auth_alg, sizeof(pmksa_entry->auth_alg));
 	ss.read((char *) &pmksa_entry->reauth_time, sizeof(pmksa_entry->reauth_time));
 	ss.read((char *) &pmksa_entry->expiration, sizeof(pmksa_entry->expiration));
 	ss.read((char *) &pmksa_entry->opportunistic, sizeof(pmksa_entry->opportunistic));
