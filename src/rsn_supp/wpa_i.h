@@ -302,6 +302,7 @@ struct wpa_sm {
 	unsigned int last_kck_key_mgmt;
 	int last_kck_eapol_key_ver;
 	u8 last_kck_aa[ETH_ALEN];
+	enum rsn_hash_alg last_kck_hash_alg; /* hash_alg for Known STA ID MIC */
 	int last_eapol_key_ver;
 
 	const struct security_profile_entry *security_profile;

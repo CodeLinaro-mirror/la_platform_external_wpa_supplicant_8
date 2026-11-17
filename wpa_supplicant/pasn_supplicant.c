@@ -1268,6 +1268,33 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 		wpa_printf(MSG_DEBUG, "EPPKE: Failed to configure RSNE");
 		goto fail;
 	}
+
+	/*
+	 * IEEE P802.11bi/D6.0 §11.13 / §12.16.9.1: include a Known STA
+	 * Identification element in EPPKE Auth frame 1 (SME-in-driver path)
+	 * when re-authenticating to an AP with which we share a PTK-KCK from
+	 * a previous session and the AP advertises Known STA Identification
+	 * support.  A valid element causes the AP to skip SA Query and
+	 * AUTH_REFUSED_TEMPORARILY entirely.
+	 * This mirrors the injection in wpas_eppke_initialize() for the
+	 * SME-in-userspace path.
+	 */
+	if (awork->auth_alg == WLAN_AUTH_EPPKE &&
+	    wpa_bss_ext_capab(bss, WLAN_EXT_CAPAB_KNOWN_STA_IDENTIFICATION)) {
+		struct wpabuf *known_sta_ie;
+		const u8 *aa = awork->is_ml_peer ? awork->peer_addr :
+						   bss->bssid;
+
+		known_sta_ie = wpa_sm_known_sta_identification(wpa_s->wpa, aa,
+							       bss->tsf);
+		if (known_sta_ie) {
+			wpa_printf(MSG_DEBUG,
+				   "EPPKE: Adding Known STA Identification element to Auth frame 1 (external auth)");
+			pasn_set_extra_ies(pasn, wpabuf_head(known_sta_ie),
+					   wpabuf_len(known_sta_ie));
+			wpabuf_free(known_sta_ie);
+		}
+	}
 #endif /* CONFIG_ENC_ASSOC */
 
 	/* PASN has not been defined to be modified for RSN overriding, so use

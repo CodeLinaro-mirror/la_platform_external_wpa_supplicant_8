@@ -4073,6 +4073,19 @@ static int wpas_rx_enc_assoc_resp(struct wpa_supplicant *wpa_s, const u8 *aa,
 			       entry->ptk.kck, entry->ptk.kck_len,
 			       entry->ptk.kek, entry->ptk.kek_len);
 
+	/*
+	 * Update last_kck so that the next EPPKE re-authentication can include
+	 * a valid Known STA Identification element (IEEE P802.11bi §11.13).
+	 * This is done here (on successful association) so that last_kck always
+	 * reflects the KCK of the most recently completed security association.
+	 */
+	wpa_sm_set_last_kck(wpa_s->wpa,
+			    entry->ptk.kck, entry->ptk.kck_len,
+			    entry->akmp, entry->ptk.kck_len,
+			    aa,
+			    entry->auth_alg == WLAN_AUTH_802_1X ?
+			    RSN_HASH_NOT_SPECIFIED : entry->ptk.hash_alg);
+
 #ifdef CONFIG_TESTING_OPTIONS
 	wpa_sm_set_ptk_tk(wpa_s->wpa, entry->ptk.tk, entry->ptk.tk_len);
 #endif /* CONFIG_TESTING_OPTIONS */

@@ -749,6 +749,9 @@ void wpa_sm_set_cur_pmksa(struct wpa_sm *sm,
 			  struct rsn_pmksa_cache_entry *entry);
 struct rsn_pmksa_cache_entry * wpa_sm_get_cur_pmksa(struct wpa_sm *sm);
 const u8 * wpa_sm_get_auth_addr(struct wpa_sm *sm);
+void wpa_sm_set_last_kck(struct wpa_sm *sm, const u8 *kck, size_t kck_len,
+			 int key_mgmt, size_t pmk_len, const u8 *aa,
+			 int hash_alg);
 void wpa_sm_set_smd_addr(struct wpa_sm *sm, const u8 *smd_addr,
 			 bool per_ap_ptk);
 bool wpa_sm_smd_per_ap_ptk(struct wpa_sm *sm);

@@ -7916,6 +7916,30 @@ void wpa_sm_set_driver_bss_selection(struct wpa_sm *sm,
 }
 
 
+void wpa_sm_set_last_kck(struct wpa_sm *sm, const u8 *kck, size_t kck_len,
+			 int key_mgmt, size_t pmk_len, const u8 *aa,
+			 int hash_alg)
+{
+	if (!sm)
+		return;
+	os_memset(sm->last_kck, 0, sizeof(sm->last_kck));
+	if (kck && kck_len && kck_len <= sizeof(sm->last_kck)) {
+		os_memcpy(sm->last_kck, kck, kck_len);
+		sm->last_kck_len = kck_len;
+		sm->last_kck_pmk_len = pmk_len;
+		sm->last_kck_key_mgmt = key_mgmt;
+		sm->last_kck_eapol_key_ver = 0;
+		sm->last_kck_hash_alg = hash_alg;
+		if (aa)
+			os_memcpy(sm->last_kck_aa, aa, ETH_ALEN);
+		else
+			os_memset(sm->last_kck_aa, 0, ETH_ALEN);
+	} else {
+		sm->last_kck_len = 0;
+	}
+}
+
+
 struct wpabuf * wpa_sm_known_sta_identification(struct wpa_sm *sm, const u8 *aa,
 						u64 timestamp)
 {
@@ -7923,6 +7947,7 @@ struct wpabuf * wpa_sm_known_sta_identification(struct wpa_sm *sm, const u8 *aa,
 	unsigned int mic_len;
 	const u8 *start;
 	u8 *mic;
+	int ver;
 
 	if (!sm || sm->last_kck_len == 0)
 		return NULL;
@@ -7930,8 +7955,22 @@ struct wpabuf * wpa_sm_known_sta_identification(struct wpa_sm *sm, const u8 *aa,
 	if (!ether_addr_equal(aa, sm->last_kck_aa))
 		return NULL;
 
+	/*
+	 * Determine the EAPOL-Key MIC version the same way the AP does in
+	 * wpa_auth_sm_known_sta_identification() so both sides compute the
+	 * same MIC over the Known STA Identification element.
+	 */
+	if (wpa_use_akm_defined(sm->last_kck_key_mgmt))
+		ver = WPA_KEY_INFO_TYPE_AKM_DEFINED;
+	else if (wpa_use_cmac(sm->last_kck_key_mgmt))
+		ver = WPA_KEY_INFO_TYPE_AES_128_CMAC;
+	else if (sm->pairwise_cipher != WPA_CIPHER_TKIP)
+		ver = WPA_KEY_INFO_TYPE_HMAC_SHA1_AES;
+	else
+		ver = WPA_KEY_INFO_TYPE_HMAC_MD5_RC4;
+
 	mic_len = wpa_mic_len(sm->last_kck_key_mgmt, sm->last_kck_pmk_len,
-			      sm->hash_alg, sm->pasn_group);
+			      sm->last_kck_hash_alg, sm->pasn_group);
 
 	ie = wpabuf_alloc(3 + 8 + 1 + mic_len);
 	if (!ie)
@@ -7945,8 +7984,8 @@ struct wpabuf * wpa_sm_known_sta_identification(struct wpa_sm *sm, const u8 *aa,
 	wpabuf_put_u8(ie, mic_len);
 	mic = wpabuf_put(ie, mic_len);
 	if (wpa_eapol_key_mic(sm->last_kck, sm->last_kck_len,
-			      sm->last_kck_key_mgmt, sm->hash_alg,
-			      sm->last_kck_eapol_key_ver,
+			      sm->last_kck_key_mgmt, sm->last_kck_hash_alg,
+			      ver,
 			      start, 8, mic, sm->pasn_group) < 0) {
 		wpabuf_free(ie);
 		return NULL;

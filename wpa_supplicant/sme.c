@@ -871,6 +871,24 @@ static void sme_check_802_1x_pmksa_caching(struct wpa_supplicant *wpa_s,
 	     WPA_DRIVER_FLAGS2_ASSOCIATION_FRAME_ENCRYPTION))
 		wpa_s->auth_1x->derive_ptk = true;
 
+	/*
+	 * Skip PMKSA caching on a comeback retry (AUTH_REFUSED_TEMPORARILY
+	 * was received on the previous attempt).  The AP ran SA Query to
+	 * verify the existing session; the retry must perform a fresh full
+	 * EAP exchange so the AP can establish a new security association.
+	 * Clear the flag so subsequent normal re-authentications can still
+	 * use PMKSA caching.
+	 */
+	if (wpa_s->sme.auth_comeback_no_pmksa) {
+		wpa_dbg(wpa_s, MSG_DEBUG,
+			"IEEE 802.1X: Skipping PMKSA caching on comeback retry");
+		wpa_s->sme.auth_comeback_no_pmksa = false;
+		/* Clear current PMKSA so the PMKID is not included in the
+		 * RSNE of Auth frame 1, forcing a fresh full EAP exchange. */
+		pmksa_cache_clear_current(wpa_s->wpa);
+		return;
+	}
+
 	if (wpa_s->auth_1x->derive_ptk &&
 	    pmksa_cache_set_current(wpa_s->wpa, NULL, peer_addr, ssid, 0, NULL,
 				    key_mgmt, false) == 0) {
@@ -894,6 +912,8 @@ sme_build_802_1x_auth_request(struct wpa_supplicant *wpa_s,
 			      bool external)
 {
 	if (start) {
+		struct wpabuf *buf;
+
 		sme_802_1x_auth_data_free(wpa_s);
 		wpa_s->auth_1x = os_zalloc(sizeof(struct auth_802_1x_data));
 		if (!wpa_s->auth_1x)
@@ -907,7 +927,45 @@ sme_build_802_1x_auth_request(struct wpa_supplicant *wpa_s,
 		}
 
 		wpa_s->auth_1x->auth_trans = 1;
-		return sme_build_802_1x_auth_start(wpa_s, ssid, external);
+		buf = sme_build_802_1x_auth_start(wpa_s, ssid, external);
+		if (!buf)
+			return NULL;
+
+		/*
+		 * IEEE P802.11bi/D6.0 §11.13 / §12.16.8.3: include a Known
+		 * STA Identification element in 802.1X Auth frame 1 when
+		 * re-authenticating to an AP with which we share a PTK-KCK
+		 * from a previous session.  A valid element causes the AP to
+		 * skip SA Query and AUTH_REFUSED_TEMPORARILY entirely.
+		 */
+		if (bss &&
+		    wpa_bss_ext_capab(bss,
+				      WLAN_EXT_CAPAB_KNOWN_STA_IDENTIFICATION)) {
+			struct wpabuf *known_sta_ie;
+			/*
+			 * Use the AP MLD address for MLD connections so it
+			 * matches last_kck_aa which is stored as the auth
+			 * address (MLD addr when valid_links is set).
+			 */
+			const u8 *aa = sme_get_peer_addr(wpa_s, external);
+
+			known_sta_ie = wpa_sm_known_sta_identification(
+				wpa_s->wpa, aa, bss->tsf);
+			if (known_sta_ie) {
+				struct wpabuf *combined;
+
+				wpa_printf(MSG_DEBUG,
+					   "IEEE 802.1X: Adding Known STA Identification element to Auth frame 1");
+				combined = wpabuf_concat(buf, known_sta_ie);
+				if (!combined) {
+					wpabuf_free(buf);
+					return NULL;
+				}
+				buf = combined;
+			}
+		}
+
+		return buf;
 	}
 
 	return sme_build_802_1x_auth_continue(wpa_s);
@@ -1478,6 +1536,30 @@ static int wpas_eppke_initialize(struct wpa_supplicant *wpa_s,
 		    pasn_set_security_profile(pasn, sp_elem, sp_len) == 0)
 			wpa_printf(MSG_DEBUG,
 				   "EPPKE: Including empty Security Profile element in EPPKE Auth1 frame");
+	}
+
+	/*
+	 * IEEE P802.11bi/D6.0 §11.13 / §12.16.9.1:
+	 * If the STA shares a PTK-KCK with the AP from a previous session and
+	 * the AP advertises Known STA Identification support in its Extended
+	 * Capabilities element, include a Known STA Identification element in
+	 * EPPKE Auth frame 1.  A valid element causes the AP to skip the SA
+	 * Query procedure and AUTH_REFUSED_TEMPORARILY rejection entirely.
+	 */
+	if (wpa_bss_ext_capab(bss, WLAN_EXT_CAPAB_KNOWN_STA_IDENTIFICATION)) {
+		struct wpabuf *known_sta_ie;
+		const u8 *aa = pasn->is_ml_peer ? pasn->peer_addr :
+						  bss->bssid;
+
+		known_sta_ie = wpa_sm_known_sta_identification(wpa_s->wpa, aa,
+							       bss->tsf);
+		if (known_sta_ie) {
+			wpa_printf(MSG_DEBUG,
+				   "EPPKE: Adding Known STA Identification element to Auth frame 1");
+			pasn_set_extra_ies(pasn, wpabuf_head(known_sta_ie),
+					   wpabuf_len(known_sta_ie));
+			wpabuf_free(known_sta_ie);
+		}
 	}
 
 	return 0;
@@ -2763,6 +2845,17 @@ static int sme_handle_eppke_external_auth_start(struct wpa_supplicant *wpa_s,
 	}
 
 	wpa_s->sme.ext_auth_alg = ext_auth->auth_alg;
+	wpa_s->sme.ext_pairwise_cipher = ext_auth->pairwise_cipher;
+	wpa_s->sme.ext_group_cipher = ext_auth->group_cipher;
+	wpa_s->sme.ext_mgmt_group_cipher = ext_auth->group_mgmt_cipher;
+	wpa_s->sme.ext_rsn_capab = ext_auth->rsn_capab;
+	if (ext_auth->rsnxe_data &&
+	    ext_auth->rsnxe_data_len <= sizeof(wpa_s->sme.ext_rsnxe)) {
+		os_memcpy(wpa_s->sme.ext_rsnxe, ext_auth->rsnxe_data,
+			  ext_auth->rsnxe_data_len);
+		wpa_s->sme.ext_rsnxe_len = ext_auth->rsnxe_data_len;
+	}
+
 
 	if (ext_auth->mld_addr) {
 		is_ml_peer = true;
@@ -3600,6 +3693,13 @@ static void sme_handle_eppke_unknown_password_id(struct wpa_supplicant *wpa_s,
 #endif /* CONFIG_ENC_ASSOC */
 
 
+/* Forward declarations needed by sme_external_auth_mgmt_rx() and
+ * sme_process_802_1x_auth_response() */
+static void sme_auth_comeback_timer(void *eloop_ctx, void *timeout_ctx);
+static bool sme_try_auth_comeback(struct wpa_supplicant *wpa_s,
+				  const u8 *ies, size_t ies_len);
+
+
 void sme_external_auth_mgmt_rx(struct wpa_supplicant *wpa_s,
 			       const u8 *auth_frame, size_t len)
 {
@@ -3656,6 +3756,37 @@ void sme_external_auth_mgmt_rx(struct wpa_supplicant *wpa_s,
 		if (status_code == WLAN_STATUS_UNKNOWN_PASSWORD_IDENTIFIER) {
 			sme_handle_eppke_unknown_password_id(wpa_s, true);
 			return;
+		}
+
+		/*
+		 * IEEE P802.11bi/D6.0 §12.16.9.1: AP rejected EPPKE auth
+		 * temporarily while running SA Query.  Parse the PASN
+		 * Parameters element Comeback Info field and schedule a
+		 * comeback retry timer.
+		 */
+		if (status_code == WLAN_STATUS_AUTH_REFUSED_TEMPORARILY) {
+			const u8 *ies = header->u.auth.variable;
+			size_t ies_len = len - auth_length;
+
+			wpa_msg(wpa_s, MSG_DEBUG,
+				"SME: Temporary EPPKE auth reject from BSS "
+				MACSTR " (SA Query in progress)",
+				MAC2STR(header->sa));
+			eloop_cancel_timeout(sme_auth_comeback_timer,
+					     wpa_s, NULL);
+			if (sme_try_auth_comeback(wpa_s, ies, ies_len)) {
+				wpa_msg(wpa_s, MSG_INFO,
+					WPA_EVENT_AUTH_REJECT MACSTR
+					" auth_type=%u auth_transaction=%u"
+					" status_code=%u",
+					MAC2STR(header->sa),
+					WLAN_AUTH_EPPKE,
+					le_to_host16(
+					    header->u.auth.auth_transaction),
+					status_code);
+				return;
+			}
+			/* No valid comeback IE — fall through to failure */
 		}
 
 		res = wpas_pasn_auth_rx(wpa_s, header, len);
@@ -4076,6 +4207,39 @@ static void sme_process_802_1x_auth_response(struct wpa_supplicant *wpa_s,
 
 	if (auth->status_code != WLAN_STATUS_SUCCESS &&
 	    auth->status_code != WLAN_STATUS_802_1_X_AUTH_SUCCESS) {
+		/*
+		 * IEEE P802.11bi/D6.0 §12.16.8.3: AP rejected 802.1X auth
+		 * temporarily while running SA Query.  Parse the Timeout
+		 * Interval IE (type=6) and schedule a comeback retry timer.
+		 */
+		if (auth->status_code == WLAN_STATUS_AUTH_REFUSED_TEMPORARILY) {
+			wpa_msg(wpa_s, MSG_DEBUG,
+				"IEEE 802.1X: Temporary auth reject from BSS "
+				MACSTR " (SA Query in progress)",
+				MAC2STR(auth->peer));
+			eloop_cancel_timeout(sme_auth_comeback_timer,
+					     wpa_s, NULL);
+			if (sme_try_auth_comeback(wpa_s, auth->ies,
+						  auth->ies_len)) {
+				/*
+				 * Mark that the comeback retry must not use
+				 * PMKSA caching.  The AP is running SA Query
+				 * to verify the existing session; the retry
+				 * should perform a fresh full EAP exchange.
+				 */
+				wpa_s->sme.auth_comeback_no_pmksa = true;
+				wpa_msg(wpa_s, MSG_INFO,
+					WPA_EVENT_AUTH_REJECT MACSTR
+					" auth_type=%u auth_transaction=%u"
+					" status_code=%u",
+					MAC2STR(auth->peer),
+					WLAN_AUTH_802_1X,
+					auth->auth_transaction,
+					auth->status_code);
+				return;
+			}
+			/* No valid comeback IE — fall through to failure */
+		}
 		wpa_msg(wpa_s, MSG_INFO,
 			"IEEE 802.1X: Authentication failed (status=%u)",
 			auth->status_code);
@@ -4309,6 +4473,21 @@ static void sme_process_802_1x_auth_response(struct wpa_supplicant *wpa_s,
 					NULL, key_mgmt,
 					WLAN_AUTH_802_1X);
 
+			/*
+			 * Save the KCK so that a subsequent REASSOCIATE can
+			 * include a Known STA Identification element in Auth
+			 * frame 1 (IEEE P802.11bi §11.13 / §12.16.8.3).
+			 * This allows the AP to skip SA Query and
+			 * AUTH_REFUSED_TEMPORARILY on the next attempt.
+			 * Pass RSN_HASH_NOT_SPECIFIED so wpa_eapol_key_mic()
+			 * resolves the hash algorithm from key_mgmt.
+			 */
+			wpa_sm_set_last_kck(wpa_s->wpa,
+					    ptk.kck, ptk.kck_len,
+					    key_mgmt, ptk.kck_len,
+					    peer_addr,
+					    RSN_HASH_NOT_SPECIFIED);
+
 			forced_memzero(&ptk, sizeof(ptk));
 		}
 
@@ -4426,6 +4605,35 @@ void sme_event_auth(struct wpa_supplicant *wpa_s, union wpa_event_data *data)
 			return;
 		}
 
+		/*
+		 * IEEE P802.11bi/D6.0 §12.16.9.1: AP rejected EPPKE auth
+		 * temporarily while running SA Query.  Wait for the comeback
+		 * interval and retry.
+		 */
+		if (data->auth.status_code ==
+		    WLAN_STATUS_AUTH_REFUSED_TEMPORARILY) {
+			wpa_msg(wpa_s, MSG_DEBUG,
+				"SME: Temporary EPPKE auth reject from BSS "
+				MACSTR " (SA Query in progress)",
+				MAC2STR(data->auth.peer));
+			eloop_cancel_timeout(sme_auth_comeback_timer,
+					     wpa_s, NULL);
+			if (sme_try_auth_comeback(wpa_s, data->auth.ies,
+						  data->auth.ies_len)) {
+				/* Emit AUTH-REJECT so tests can detect it */
+				wpa_msg(wpa_s, MSG_INFO,
+					WPA_EVENT_AUTH_REJECT MACSTR
+					" auth_type=%u auth_transaction=%u"
+					" status_code=%u",
+					MAC2STR(data->auth.peer),
+					data->auth.auth_type,
+					data->auth.auth_transaction,
+					data->auth.status_code);
+				return;
+			}
+			/* No valid comeback IE — fall through to failure */
+		}
+
 		res = wpas_parse_pasn_frame(pasn, data->auth.auth_type,
 					    data->auth.auth_transaction,
 					    data->auth.status_code,
@@ -4476,6 +4684,10 @@ void sme_event_auth(struct wpa_supplicant *wpa_s, union wpa_event_data *data)
 				dot11RSNAConfigPMKLifetime,
 				pasn_get_ptk(pasn), NULL, NULL,
 				pasn_get_akmp(pasn), pasn->auth_alg);
+
+		/* EPPKE auth succeeded — cancel any pending comeback timer */
+		eloop_cancel_timeout(sme_auth_comeback_timer, wpa_s, NULL);
+		wpa_s->sme.auth_comeback_pending = false;
 
 		if (pasn->pmksa_entry)
 			wpa_sm_set_cur_pmksa(wpa_s->wpa, pasn->pmksa_entry);
@@ -4568,6 +4780,27 @@ void sme_event_auth(struct wpa_supplicant *wpa_s, union wpa_event_data *data)
 			ie_txt ? " ie=" : "",
 			ie_txt ? ie_txt : "");
 		os_free(ie_txt);
+
+		/*
+		 * IEEE P802.11bi/D6.0 12.16.9.1 / 12.16.8.3:
+		 * AP rejected authentication temporarily while running an SA
+		 * Query procedure.  Wait for the comeback interval and retry.
+		 */
+		if ((data->auth.auth_type == WLAN_AUTH_EPPKE ||
+		     data->auth.auth_type == WLAN_AUTH_802_1X) &&
+		    data->auth.status_code ==
+		    WLAN_STATUS_AUTH_REFUSED_TEMPORARILY) {
+			wpa_msg(wpa_s, MSG_DEBUG,
+				"SME: Temporary auth reject from BSS " MACSTR
+				" (SA Query in progress)",
+				MAC2STR(data->auth.peer));
+			eloop_cancel_timeout(sme_auth_comeback_timer,
+					     wpa_s, NULL);
+			if (sme_try_auth_comeback(wpa_s, data->auth.ies,
+						  data->auth.ies_len))
+				return;
+			/* No valid comeback IE — fall through to failure */
+		}
 
 #ifdef CONFIG_FILS
 		if (wpa_s->sme.auth_alg == WPA_AUTH_ALG_FILS ||
@@ -5462,6 +5695,155 @@ static void sme_assoc_comeback_timer(void *eloop_ctx, void *timeout_ctx)
 }
 
 
+static void sme_auth_comeback_timer(void *eloop_ctx, void *timeout_ctx)
+{
+	struct wpa_supplicant *wpa_s = eloop_ctx;
+
+	wpa_s->sme.auth_comeback_pending = false;
+
+#ifdef CONFIG_ENC_ASSOC
+	/*
+	 * SME-in-driver (external auth) EPPKE path: retry EPPKE authentication
+	 * using the parameters saved when the external auth was started.
+	 */
+	if (!(wpa_s->drv_flags & WPA_DRIVER_FLAGS_SME) &&
+	    wpa_s->sme.ext_auth_wpa_ssid &&
+	    wpa_s->sme.ext_auth_alg == WLAN_AUTH_EPPKE) {
+		const u8 *peer_addr = wpa_s->sme.ext_ml_auth ?
+			wpa_s->sme.ext_auth_ap_mld_addr :
+			wpa_s->sme.ext_auth_bssid;
+
+		wpa_msg(wpa_s, MSG_DEBUG,
+			"SME: Auth comeback timeout expired; retrying EPPKE "
+			"external authentication with " MACSTR,
+			MAC2STR(peer_addr));
+		wpas_pasn_auth_stop(wpa_s);
+		wpas_pasn_auth_start(wpa_s, wpa_s->own_addr, peer_addr,
+				     wpa_s->sme.ext_auth_key_mgmt,
+				     wpa_s->sme.ext_pairwise_cipher,
+				     wpa_s->sme.sae.group,
+				     wpa_s->sme.ext_auth_wpa_ssid->id,
+				     NULL, 0,
+				     WLAN_AUTH_EPPKE,
+				     wpa_s->sme.ext_group_cipher,
+				     wpa_s->sme.ext_mgmt_group_cipher,
+				     wpa_s->sme.ext_rsn_capab,
+				     wpa_s->sme.ext_rsnxe_len ?
+				     wpa_s->sme.ext_rsnxe : NULL,
+				     wpa_s->sme.ext_ml_auth, false);
+		return;
+	}
+#endif /* CONFIG_ENC_ASSOC */
+
+#ifdef CONFIG_IEEE8021X_AUTH
+	/*
+	 * SME-in-driver (external auth) 802.1X path: the driver owns
+	 * BSS/SSID selection so current_bss/current_ssid may not be set.
+	 * Use the external-auth state and retry via
+	 * sme_external_auth_send_802_1x().
+	 */
+	if (!(wpa_s->drv_flags & WPA_DRIVER_FLAGS_SME) &&
+	    wpa_s->sme.ext_auth_wpa_ssid &&
+	    wpa_s->sme.ext_auth_alg == WLAN_AUTH_802_1X) {
+		wpa_msg(wpa_s, MSG_DEBUG,
+			"SME: Auth comeback timeout expired; retrying 802.1X "
+			"external authentication with " MACSTR,
+			MAC2STR(wpa_s->sme.ext_auth_bssid));
+		sme_external_auth_send_802_1x(wpa_s,
+					      wpa_s->sme.ext_auth_wpa_ssid, 1);
+		return;
+	}
+#endif /* CONFIG_IEEE8021X_AUTH */
+
+	if (!wpa_s->current_bss || !wpa_s->current_ssid) {
+		wpa_msg(wpa_s, MSG_DEBUG,
+			"SME: Auth comeback timeout expired; SSID/BSSID cleared; ignoring");
+		return;
+	}
+
+	wpa_msg(wpa_s, MSG_DEBUG,
+		"SME: Auth comeback timeout expired; retrying authentication with "
+		MACSTR, MAC2STR(wpa_s->current_bss->bssid));
+
+	sme_send_authentication(wpa_s, wpa_s->current_bss,
+				wpa_s->current_ssid, 1);
+}
+
+
+/*
+ * sme_try_auth_comeback - handle AUTH_REFUSED_TEMPORARILY in an auth response
+ *
+ * For 802.1X: parses the Timeout Interval element (type=6) from the auth
+ * reject IEs.
+ * For EPPKE: parses the PASN Parameters element Comeback Info field (the AP
+ * uses hostapd_eid_pasn_comeback() which embeds the interval in the PASN
+ * Parameters element's Comeback After subfield).
+ *
+ * Schedules a retry timer and returns true if a valid comeback interval was
+ * found.
+ */
+static bool sme_try_auth_comeback(struct wpa_supplicant *wpa_s,
+				  const u8 *ies, size_t ies_len)
+{
+	struct ieee802_11_elems elems;
+	u32 timeout_interval = 0;
+	unsigned long comeback_usec;
+
+	if (!ies || !ies_len)
+		return false;
+
+	if (ieee802_11_parse_elems(ies, ies_len, &elems, 0) == ParseFailed) {
+		wpa_msg(wpa_s, MSG_INFO,
+			"SME: Auth comeback: failed to parse auth response IEs");
+		return false;
+	}
+
+	if (elems.timeout_int &&
+	    elems.timeout_int[0] == WLAN_TIMEOUT_AUTH_COMEBACK) {
+		/* 802.1X path: Timeout Interval IE with type=6 */
+		timeout_interval = WPA_GET_LE32(&elems.timeout_int[1]);
+	} else if (elems.pasn_params && elems.pasn_params_len) {
+		/* EPPKE path: PASN Parameters element with Comeback Info */
+		struct wpa_pasn_params_data pasn_params;
+
+		if (wpa_pasn_parse_parameter_ie(elems.pasn_params - 3,
+						elems.pasn_params_len + 3,
+						true, &pasn_params) == 0 &&
+		    pasn_params.after > 0) {
+			timeout_interval = pasn_params.after;
+			wpa_msg(wpa_s, MSG_DEBUG,
+				"SME: Auth comeback via PASN Parameters IE: %u TUs",
+				timeout_interval);
+		}
+	}
+
+	if (!timeout_interval) {
+		wpa_msg(wpa_s, MSG_INFO,
+			"SME: Auth comeback: missing Timeout Interval IE");
+		return false;
+	}
+
+	if (timeout_interval > 60000) {
+		/* Unprotected field — ignore unreasonably large values */
+		wpa_msg(wpa_s, MSG_DEBUG,
+			"SME: Ignore overly long auth comeback interval: %u TUs",
+			timeout_interval);
+		return false;
+	}
+
+	wpa_msg(wpa_s, MSG_DEBUG,
+		"SME: Authentication comeback interval: %u TUs",
+		timeout_interval);
+
+	wpa_s->sme.auth_comeback_pending = true;
+	comeback_usec = timeout_interval * 1024;
+	eloop_register_timeout(comeback_usec / 1000000,
+			       comeback_usec % 1000000,
+			       sme_auth_comeback_timer, wpa_s, NULL);
+	return true;
+}
+
+
 static bool sme_try_assoc_comeback(struct wpa_supplicant *wpa_s,
 				   union wpa_event_data *data)
 {
@@ -5708,6 +6090,9 @@ void sme_clear_on_disassoc(struct wpa_supplicant *wpa_s)
 	sme_802_1x_auth_data_free(wpa_s);
 #endif /* CONFIG_IEEE8021X_AUTH */
 	sme_stop_sa_query(wpa_s);
+	eloop_cancel_timeout(sme_auth_comeback_timer, wpa_s, NULL);
+	wpa_s->sme.auth_comeback_pending = false;
+	wpa_s->sme.auth_comeback_no_pmksa = false;
 }
 
 
@@ -5725,6 +6110,7 @@ void sme_deinit(struct wpa_supplicant *wpa_s)
 	eloop_cancel_timeout(sme_auth_timer, wpa_s, NULL);
 	eloop_cancel_timeout(sme_obss_scan_timeout, wpa_s, NULL);
 	eloop_cancel_timeout(sme_assoc_comeback_timer, wpa_s, NULL);
+	eloop_cancel_timeout(sme_auth_comeback_timer, wpa_s, NULL);
 }
 
 
@@ -6165,6 +6551,17 @@ void sme_event_unprot_disconnect(struct wpa_supplicant *wpa_s, const u8 *sa,
 		return;
 	if (wpa_s->sme.sa_query_count > 0)
 		return;
+	/*
+	 * IEEE P802.11bi/D6.0 design_discussion: while waiting for an
+	 * authentication comeback (AUTH_REFUSED_TEMPORARILY), the STA must
+	 * not initiate SA Query because the previous session keys are no
+	 * longer valid for the re-authenticating STA.
+	 */
+	if (wpa_s->sme.auth_comeback_pending) {
+		wpa_dbg(wpa_s, MSG_DEBUG,
+			"SME: Suppress SA Query initiation during auth comeback wait");
+		return;
+	}
 #ifdef CONFIG_TESTING_OPTIONS
 	if (wpa_s->disable_sa_query)
 		return;
@@ -6299,6 +6696,20 @@ void sme_sa_query_rx(struct wpa_supplicant *wpa_s, const u8 *da, const u8 *sa,
 
 	wpa_dbg(wpa_s, MSG_DEBUG, "SME: Received SA Query frame from "
 		MACSTR " (trans_id %02x%02x)", MAC2STR(sa), data[1], data[2]);
+
+	/*
+	 * IEEE P802.11bi/D6.0 design_discussion: while waiting for an
+	 * authentication comeback (AUTH_REFUSED_TEMPORARILY), the STA must
+	 * not respond to SA Query Requests because the previous session keys
+	 * are no longer valid for the re-authenticating STA.
+	 */
+	if (data[0] == WLAN_SA_QUERY_REQUEST &&
+	    wpa_s->sme.auth_comeback_pending) {
+		wpa_dbg(wpa_s, MSG_DEBUG,
+			"SME: Ignore SA Query Request from " MACSTR
+			" during auth comeback wait", MAC2STR(sa));
+		return;
+	}
 
 #ifdef CONFIG_OCV
 	if (wpa_sm_ocv_enabled(wpa_s->wpa)) {
